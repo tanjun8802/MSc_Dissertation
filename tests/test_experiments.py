@@ -68,7 +68,13 @@ def test_working_notebooks_compile_and_new_experiment_has_no_saved_outputs():
                     assert cell.execution_count is None and cell.outputs == []
         assert any(
             name in json.dumps(notebook)
-            for name in ("run_experiment", "run_baselines", "run_discovery", "run_study")
+            for name in (
+                "run_experiment",
+                "run_baselines",
+                "run_discovery",
+                "run_study",
+                "run_phi_study",
+            )
         )
 
 
@@ -214,11 +220,16 @@ def test_diagnostics_are_per_goal_visible_saved_and_do_not_change_training(
         assert (observed / relative / "critic-losses.png").stat().st_size > 1000
 
 
-def test_notebooks_default_to_full_configs_and_explicit_diagnostics():
+def test_notebook_defaults_and_explicit_diagnostic_entrypoints():
     for path in (ROOT / "experiments/working").glob("*.ipynb"):
         notebook = nbformat.read(path, as_version=4)
         source = "\n".join(c.source for c in notebook.cells if c.cell_type == "code")
-        if path.stem.endswith("Baseline_Study"):
+        if path.stem == "TBTRL_GridworldMaze_DQN_GapRegularisation":
+            assert "SMOKE = True" in source and "RUN_AUDIT = True" in source
+            assert "audit_action_margins(" in source and "plot_gap_factorial(" in source
+        elif path.stem == "TBTRL_GridworldMaze_DQN_PhiProbe":
+            assert "SMOKE = False" in source and "run_phi_study(" in source
+        elif path.stem.endswith("Baseline_Study"):
             assert "SMOKE = True" in source and "on_task_end=DIAGNOSTICS" in source
         elif "MADE" not in path.stem and "PMO" not in path.stem:
             assert "SMOKE = False" in source and "on_task_end=diagnostics" in source

@@ -15,6 +15,7 @@ from tbtrl.losses import (
 )
 from tbtrl.random import set_seed
 from tbtrl.replay import ReplayBuffer
+from tbtrl.training.action_gap import advantage_target, validate_advantage_alpha
 from tbtrl.training.common import LossHistory, validate_training_options
 from tbtrl.training.results import DQNResult
 from tbtrl.training.task_selection import KReplayOptions, TaskSelector
@@ -64,6 +65,7 @@ def train_dqn(
     current_buffer=None,
     k_replay=None,
     selector_state=None,
+    advantage_alpha=0.0,
 ):
     """
     Functional factorised critic:
@@ -123,6 +125,7 @@ def train_dqn(
         raise ValueError("make_env must be provided.")
     if train_freq < 1:
         raise ValueError("train_freq must be >= 1.")
+    validate_advantage_alpha(advantage_alpha)
     if device is None:
         device = next(q_network.parameters()).device
     device = torch.device(device)
@@ -244,7 +247,13 @@ def train_dqn(
             else:
                 done = torch.clamp(terminated + truncated, min=0.0, max=1.0)
                 bootstrap_mask = 1.0 - done
-        return rewards + gamma * bootstrap_mask * next_q
+            target = rewards + gamma * bootstrap_mask * next_q
+            if advantage_alpha > 0:
+                current_values = q_all_actions_from_goal(
+                    q_target_network, batch.obs, next_goal_batch
+                )
+                target = advantage_target(target, current_values, batch.actions, advantage_alpha)
+        return target
 
     def factorised_q_from_batch(batch, batch_goal):
         action_onehot = action_onehot_from_batch(batch)
@@ -519,6 +528,15 @@ def train_dqn(
         if lr_goal_init > 0.0:
             opt_goal.step()
         bounded_metrics = {}
+        gap_metrics = dict(
+            advantage_alpha=advantage_alpha,
+            gap_target_action_values=(
+                int(num_actions)
+                * (len(current_batch.obs) + sum(len(b.obs) for _, _, b in replay_batches))
+                if advantage_alpha > 0
+                else 0
+            ),
+        )
         if selector is not None:
             selector.updates += 1
             first_update = False
@@ -533,6 +551,7 @@ def train_dqn(
                 update_seconds=time.perf_counter() - update_started,
                 optimiser_updates=selector.updates,
                 weighting_gradient_passes_total=selector.gradient_passes,
+                **gap_metrics,
                 **gradient_metrics,
             )
             if refresh:
@@ -560,6 +579,7 @@ def train_dqn(
                 "psi_norm": psi_raw_norm_loss.detach().item(),
                 "total": total_loss.detach().item(),
                 "replay_tasks": len(replay_batches),
+                **gap_metrics,
                 **bounded_metrics,
                 **radius_metrics,
             }

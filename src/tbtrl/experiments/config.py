@@ -204,6 +204,10 @@ class ExperimentConfig:
                 raise ValueError(f"Unknown or runner-owned training settings: {sorted(unknown)}")
         for phase in ({}, self.scratch, self.first_task, self.recovery):
             settings = dict(self.training, **phase)
+            if self.algorithm == "dqn":
+                from tbtrl.training.action_gap import validate_advantage_alpha
+
+                validate_advantage_alpha(settings.get("advantage_alpha", 0.0))
             if settings.get("k_replay") is not None:
                 from tbtrl.training.task_selection import KReplayOptions
 
