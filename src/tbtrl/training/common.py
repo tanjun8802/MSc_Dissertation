@@ -1,6 +1,56 @@
 """Validation and bounded diagnostics shared by both training algorithms."""
 
 import math
+from numbers import Real
+
+
+def _finite(value):
+    return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def validate_training_scalars(settings):
+    """Check resolved trainer arguments before allocating networks or optimisers."""
+    for name in (
+        "lr_sa",
+        "lr_goal_init",
+        "lr_actor",
+        "lr_critic",
+        "lr_ent_coef",
+        "replay_loss_coef",
+        "sigreg_coef",
+        "goal_separation_coef",
+        "phi_raw_norm_coef",
+        "psi_raw_norm_coef",
+    ):
+        if name in settings and (not _finite(settings[name]) or settings[name] < 0):
+            raise ValueError(f"{name} must be finite and nonnegative.")
+    cosine = settings["goal_separation_target_cosine"]
+    if not _finite(cosine) or not -1 <= cosine <= 1:
+        raise ValueError("goal_separation_target_cosine must be within [-1, 1].")
+    for name in (
+        "actor_grad_clip_norm",
+        "critic_grad_clip_norm",
+        "obs_norm_clip",
+        "initial_alpha",
+        "covariance_target_variance",
+    ):
+        if name in settings and (not _finite(settings[name]) or settings[name] <= 0):
+            raise ValueError(f"{name} must be finite and positive.")
+    for name in ("min_alpha", "max_alpha", "max_abs_q", "phi_norm_target", "psi_norm_target"):
+        value = settings.get(name)
+        if value is not None and (not _finite(value) or value <= 0):
+            raise ValueError(f"{name} must be finite and positive.")
+    entropy = settings.get("ent_coef", "auto")
+    if entropy != "auto" and (not _finite(entropy) or entropy <= 0):
+        raise ValueError("ent_coef must be finite and positive or 'auto'.")
+    for name in ("target_entropy", "q_target_min", "q_target_max"):
+        value = settings.get(name)
+        if value is not None and not _finite(value):
+            raise ValueError(f"{name} must be finite or None.")
+    for lower, upper in (("min_alpha", "max_alpha"), ("q_target_min", "q_target_max")):
+        lo, hi = settings.get(lower), settings.get(upper)
+        if lo is not None and hi is not None and lo > hi:
+            raise ValueError(f"{lower} must not exceed {upper}.")
 
 
 def validate_training_options(
@@ -54,3 +104,20 @@ class LossHistory(list):
             self[-1] = row
         else:
             super().append(row)
+
+
+def terminal_source_count(env, batches):
+    """Count relabelled terminal sources on refresh draws only, even for mask-off controls."""
+    if not getattr(env, "exclude_goal_starts", False) or not hasattr(env, "decision_mask"):
+        return {}
+    import torch
+
+    counts = [
+        (
+            ~env.decision_mask(
+                batch.obs, torch.as_tensor(goal, device=batch.obs.device, dtype=batch.obs.dtype)
+            )
+        ).sum()
+        for goal, batch in batches
+    ]
+    return {"terminal_sources": int(torch.stack(counts).sum().item()) if counts else 0}

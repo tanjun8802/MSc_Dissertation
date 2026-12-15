@@ -9,19 +9,27 @@ import torch.nn.functional as F
 from torch import nn, optim
 
 from tbtrl.evaluation import evaluate_policy_metrics, evaluate_policy_with_success
-from tbtrl.losses import CovarianceRegularizer
+from tbtrl.losses import CovarianceRegularizer, decision_mean
 from tbtrl.normalization import RunningMeanStd
 from tbtrl.random import preserve_rng_state, set_seed
 from tbtrl.replay import ReplayBuffer
 from tbtrl.training.actor import (
+    ActorLRRamp,
     ActorRegularizer,
     ActorTBTRLOptions,
     actor_gradient_statistics,
     policy_objective,
     policy_retention_kl,
 )
-from tbtrl.training.common import LossHistory, validate_training_options
+from tbtrl.training.common import (
+    LossHistory,
+    terminal_source_count,
+    validate_training_options,
+    validate_training_scalars,
+)
+from tbtrl.training.contrasts import PROBE_SIZE, continuous_contrasts
 from tbtrl.training.results import SACResult
+from tbtrl.training.task_selection import TaskSelector
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,7 @@ def train_sac(
     eval_episodes=8,
     enable_early_stop: bool = True,
     sigreg_coef: float = 0.0,
+    covariance_target_variance: float = 1.0,
     sketch_dim: int = 64,
     goal_separation_coef: float = 0.0,
     goal_separation_target_cosine: float = 0.85,
@@ -94,6 +103,10 @@ def train_sac(
     eval_success_metric: str = "ever",
     eval_hold_steps: int = 10,
     optimizer_state: dict | None = None,
+    k_replay: dict | None = None,
+    selector_state: dict | None = None,
+    actor_lr_ramp: dict | None = None,
+    admit_task: bool = True,
 ):
     """
     Factorised SAC-TBTRL trainer with independent critic branches.
@@ -135,6 +148,9 @@ def train_sac(
 
     Those methods must return disjoint parameter iterables.
     """
+    validate_training_scalars(locals())
+    if selector_state and k_replay is None:
+        raise ValueError("Restoring selector_state requires k_replay.")
     if actor is None:
         raise ValueError("actor must be provided.")
     if critic is None:
@@ -167,22 +183,6 @@ def train_sac(
         raise ValueError("tau must be in (0, 1].")
     if not 0.0 <= gamma <= 1.0:
         raise ValueError("gamma must be in [0, 1].")
-    if obs_norm_clip <= 0.0:
-        raise ValueError("obs_norm_clip must be positive.")
-    if isinstance(ent_coef, str) and ent_coef != "auto":
-        raise ValueError("ent_coef must be a positive float or 'auto'.")
-    if isinstance(ent_coef, (float, int)) and ent_coef <= 0.0:
-        raise ValueError("Fixed ent_coef must be positive.")
-    if sigreg_coef < 0.0:
-        raise ValueError("sigreg_coef must be >= 0.")
-    if goal_separation_coef < 0.0:
-        raise ValueError("goal_separation_coef must be >= 0.")
-    if phi_raw_norm_coef < 0.0:
-        raise ValueError("phi_raw_norm_coef must be >= 0.")
-    if psi_raw_norm_coef < 0.0:
-        raise ValueError("psi_raw_norm_coef must be >= 0.")
-    if not -1.0 <= goal_separation_target_cosine <= 1.0:
-        raise ValueError("goal_separation_target_cosine must be within [-1, 1].")
     if device is None:
         device = next(critic.parameters()).device
     device = torch.device(device)
@@ -216,27 +216,34 @@ def train_sac(
         raise ValueError("Invalid evaluation success criterion.")
     if not isinstance(entropy_tuning_start, int) or entropy_tuning_start < 0:
         raise ValueError("entropy_tuning_start must be a nonnegative integer.")
-    for name, value in (
-        ("min_alpha", min_alpha),
-        ("max_alpha", max_alpha),
-        ("max_abs_q", max_abs_q),
-    ):
-        if value is not None and (not np.isfinite(value) or value <= 0):
-            raise ValueError(f"{name} must be finite and positive.")
-    if min_alpha is not None and max_alpha is not None and min_alpha > max_alpha:
-        raise ValueError("min_alpha must not exceed max_alpha.")
     has_critic_factors = callable(getattr(critic, "phi1_forward", None))
     if not has_critic_factors and any(
         (sigreg_coef, goal_separation_coef, phi_raw_norm_coef, psi_raw_norm_coef)
     ):
         raise ValueError("Critic factor penalties require factorised critics.")
+    ramp = ActorLRRamp.from_dict(actor_lr_ramp) if actor_lr_ramp is not None else None
+    selector = TaskSelector(k_replay, selector_state) if k_replay is not None else None
+    if selector is not None:
+        if current_buffer is None or not relabel_rewards:
+            raise ValueError("Bounded SAC requires global relabelling.")
+        if not has_critic_factors and selector.options.selector != "random":
+            raise ValueError("Bounded MLP controls require random replay.")
+        if replay_ratio != 0 or replay_tasks_per_batch is not None:
+            raise ValueError("k_replay owns SAC replay budgets.")
+        if selector.options.weighting != "uniform":
+            raise ValueError("Bounded SAC supports uniform weighting only.")
+        if replay_task_buffers and not selector_state:
+            raise ValueError("Existing k_replay archives require their selector_state.")
+    replay_diagnostics = []
     actor_options = ActorTBTRLOptions.from_dict(actor_tbtrl or {})
     actor_regularizer = ActorRegularizer(actor, actor_options) if actor_tbtrl is not None else None
     if {id(p) for p in actor.parameters()} & {id(p) for p in critic.parameters()}:
         raise ValueError("Actor and critic parameters must be separate.")
     set_seed(seed)
     env.action_space.seed(seed)
-    sigreg_loss = CovarianceRegularizer(sketch_dim=sketch_dim)
+    sigreg_loss = CovarianceRegularizer(
+        sketch_dim=sketch_dim, target_variance=covariance_target_variance
+    )
     loss_history = LossHistory(eval_freq)
     if replay_task_buffers is None:
         replay_task_buffers = {}
@@ -361,8 +368,6 @@ def train_sac(
         False,
     ):
         raise ValueError("Current replay buffer does not match the SAC training specification.")
-    if initial_alpha <= 0 or not np.isfinite(initial_alpha):
-        raise ValueError("initial_alpha must be finite and positive.")
     if target_entropy is None:
         target_entropy = -float(action_dim)
     if ent_coef == "auto":
@@ -487,6 +492,13 @@ def train_sac(
                 target = torch.clamp(target, min=q_target_min, max=q_target_max)
         return target
 
+    def decision_mask(batch, raw_goals):
+        if not getattr(env, "mask_terminal_sources", False):
+            return None
+        return env.decision_mask(
+            batch.obs, goal_batch_for(raw_goals, len(batch.obs), batch.obs.device)
+        )
+
     def critic_td_losses(
         batch, raw_goal_batch: torch.Tensor, ent_coef_tensor: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -507,12 +519,22 @@ def train_sac(
                     f"Unstable {name} at task={task_id} step={global_step}; inspect training.log before resuming."
                 )
         loss_fn = F.mse_loss if critic_loss == "mse" else F.smooth_l1_loss
+        mask = decision_mask(batch, raw_goal_batch)
+        if mask is not None:
+            return (
+                decision_mean(loss_fn(q1, target, reduction="none"), mask),
+                decision_mean(loss_fn(q2, target, reduction="none"), mask),
+            )
         td_loss1 = loss_fn(q1, target)
         td_loss2 = loss_fn(q2, target)
         return (td_loss1, td_loss2)
 
     def seen_goals_tensor() -> torch.Tensor:
-        seen_task_ids = sorted(task_goals.keys())
+        seen_task_ids = (
+            sorted([task_id, *selector.selected])
+            if selector is not None
+            else sorted(task_goals.keys())
+        )
         return torch.as_tensor(
             np.asarray(
                 [task_goals[seen_task_id] for seen_task_id in seen_task_ids], dtype=np.float32
@@ -686,6 +708,7 @@ def train_sac(
                     alpha=current_ent_coef().item(),
                     evaluation=rows,
                     gradients=gradients,
+                    **({"actor_lr": opt_actor.param_groups[0]["lr"]} if ramp and updates else {}),
                 )
             )
             if gradients:
@@ -753,34 +776,101 @@ def train_sac(
         for _ in range(gradient_steps):
             current_batch = buffer.sample(batch_size)
             current_goal_tensor = goal_batch_for(training_goal, current_batch.obs.shape[0], device)
-            eligible_old_task_ids = []
-            for old_task_id, old_buffer in replay_task_buffers.items():
-                if old_buffer is None:
-                    continue
-                if len(old_buffer) < 1:
-                    continue
-                if old_task_id not in task_goals:
-                    raise KeyError(f"Missing goal for replay task {old_task_id}.")
-                eligible_old_task_ids.append(old_task_id)
-            replay_batches = []
-            if len(eligible_old_task_ids) > 0 and replay_ratio > 0.0:
-                if replay_tasks_per_batch is None:
-                    n_old_tasks = len(eligible_old_task_ids)
-                else:
-                    n_old_tasks = min(int(replay_tasks_per_batch), len(eligible_old_task_ids))
-                cycle_index = update_count % len(eligible_old_task_ids)
-                ordered_old_task_ids = (
-                    eligible_old_task_ids[cycle_index:] + eligible_old_task_ids[:cycle_index]
-                )
-                selected_old_task_ids = ordered_old_task_ids[:n_old_tasks]
-                replay_batch_size = max(1, int(batch_size * replay_ratio / n_old_tasks))
-                for old_task_id in selected_old_task_ids:
-                    old_buffer = replay_task_buffers[old_task_id]
-                    if len(old_buffer) < replay_batch_size and current_buffer is None:
+            if selector is not None:
+                options = selector.options
+                refresh = update_count == 0 or selector.updates % options.refresh_updates == 0
+                if refresh:
+                    started = time.perf_counter()
+                    candidates = [
+                        i
+                        for i in selector.candidate_ids
+                        if i != task_id and i in replay_task_buffers and len(replay_task_buffers[i])
+                    ]
+                    profiles = {}
+                    if candidates:
+                        with torch.no_grad():
+                            goals = normalize_goal(
+                                goal_batch_for(
+                                    np.asarray(
+                                        [task_goals[i] for i in candidates], dtype=np.float32
+                                    ),
+                                    len(candidates),
+                                    device,
+                                )
+                            )
+                            if not has_critic_factors:
+                                # Random selection uses only IDs. Geometry diagnostics
+                                # for the MLP control describe the input coordinates.
+                                vectors = goals
+                            else:
+                                psi1 = critic.psi1_forward(goals)
+                                psi2 = critic.psi2_forward(goals)
+                                if options.selector == "contrast":
+                                    vectors = continuous_contrasts(
+                                        critic,
+                                        normalize_state(current_batch.obs[:PROBE_SIZE]),
+                                        current_batch.actions,
+                                        psi1,
+                                        psi2,
+                                    )
+                                else:
+                                    vectors = torch.cat((psi1, psi2), dim=1)
+                            profiles = dict(zip(candidates, vectors.cpu().numpy()))
+                    _, geometry = selector.select(profiles)
+                    elapsed = time.perf_counter() - started
+                replay_batches = [
+                    (task_goals[i], replay_task_buffers[i].sample(n))
+                    for i, n in zip(selector.selected, selector.sample_counts(selector.selected))
+                ]
+                selector.updates += 1
+                if refresh:
+                    replay_diagnostics.append(
+                        dict(
+                            step=global_step,
+                            optimiser_updates=selector.updates,
+                            selected_tasks=selector.selected.copy(),
+                            candidate_ids=candidates,
+                            replay_samples=sum(len(batch.obs) for _, batch in replay_batches),
+                            regularised_goals=1 + len(selector.selected),
+                            selector_seconds=elapsed,
+                            contrast_state_actions=(
+                                2 * min(PROBE_SIZE, len(current_batch.obs))
+                                if candidates and options.selector == "contrast"
+                                else 0
+                            ),
+                            **terminal_source_count(env, replay_batches),
+                            **geometry,
+                        )
+                    )
+            else:
+                eligible_old_task_ids = []
+                for old_task_id, old_buffer in replay_task_buffers.items():
+                    if old_buffer is None:
                         continue
-                    old_batch = old_buffer.sample(replay_batch_size)
-                    old_goal = task_goals[old_task_id]
-                    replay_batches.append((old_goal, old_batch))
+                    if len(old_buffer) < 1:
+                        continue
+                    if old_task_id not in task_goals:
+                        raise KeyError(f"Missing goal for replay task {old_task_id}.")
+                    eligible_old_task_ids.append(old_task_id)
+                replay_batches = []
+                if len(eligible_old_task_ids) > 0 and replay_ratio > 0.0:
+                    if replay_tasks_per_batch is None:
+                        n_old_tasks = len(eligible_old_task_ids)
+                    else:
+                        n_old_tasks = min(int(replay_tasks_per_batch), len(eligible_old_task_ids))
+                    cycle_index = update_count % len(eligible_old_task_ids)
+                    ordered_old_task_ids = (
+                        eligible_old_task_ids[cycle_index:] + eligible_old_task_ids[:cycle_index]
+                    )
+                    selected_old_task_ids = ordered_old_task_ids[:n_old_tasks]
+                    replay_batch_size = max(1, int(batch_size * replay_ratio / n_old_tasks))
+                    for old_task_id in selected_old_task_ids:
+                        old_buffer = replay_task_buffers[old_task_id]
+                        if len(old_buffer) < replay_batch_size and current_buffer is None:
+                            continue
+                        old_batch = old_buffer.sample(replay_batch_size)
+                        old_goal = task_goals[old_task_id]
+                        replay_batches.append((old_goal, old_batch))
             ent_coef_tensor = current_ent_coef().detach()
             (current_td_loss1, current_td_loss2) = critic_td_losses(
                 current_batch, current_goal_tensor, ent_coef_tensor
@@ -852,7 +942,8 @@ def train_sac(
             q2_pi = critic.q2_forward(state_batch, sampled_actions, goal_batch)
             min_q_pi = torch.minimum(q1_pi, q2_pi)
             ent_coef_tensor = current_ent_coef().detach()
-            actor_current = (ent_coef_tensor * log_prob - min_q_pi).mean()
+            current_mask = decision_mask(current_batch, current_goal_tensor)
+            actor_current = decision_mean(ent_coef_tensor * log_prob - min_q_pi, current_mask)
             actor_replay = zero_scalar()
             actor_penalty = zero_scalar()
             actor_kl = zero_scalar()
@@ -865,6 +956,7 @@ def train_sac(
                     old_actor_losses = []
                     if actor_options.replay_loss_coef > 0:
                         for old_goal, old_batch in replay_batches:
+                            old_mask = decision_mask(old_batch, old_goal)
                             old_goals = normalize_goal(
                                 goal_batch_for(old_goal, old_batch.obs.shape[0], device)
                             )
@@ -874,10 +966,11 @@ def train_sac(
                                 normalize_state(old_batch.obs),
                                 old_goals,
                                 ent_coef_tensor,
+                                mask=old_mask,
                             )
                             old_actor_losses.append(old_loss)
                             old_entropy_residuals.append(
-                                (old_log_prob.detach() + target_entropy).mean()
+                                decision_mean(old_log_prob.detach() + target_entropy, old_mask)
                             )
                     if retention_reference is not None:
                         old_kls = [
@@ -888,6 +981,7 @@ def train_sac(
                                 normalize_goal(
                                     goal_batch_for(old_goal, old_batch.obs.shape[0], device)
                                 ),
+                                mask=decision_mask(old_batch, old_goal),
                             )
                             for old_goal, old_batch in replay_batches
                         ]
@@ -923,18 +1017,25 @@ def train_sac(
                 actor_grad_norm = nn.utils.clip_grad_norm_(
                     actor.parameters(), max_norm=actor_grad_clip_norm, error_if_nonfinite=True
                 )
+                if ramp is not None:
+                    # Apply after clipping. Scaling Adam's gradient instead can
+                    # be cancelled by its adaptive second-moment denominator.
+                    for group in opt_actor.param_groups:
+                        group["lr"] = ramp.rate(lr_actor, update_count + 1)
                 opt_actor.step()
             finally:
                 set_requires_grad(critic1_params, requires_grad=True)
                 set_requires_grad(critic2_params, requires_grad=True)
             if log_ent_coef is not None:
-                ent_coef_loss = -(log_ent_coef * (log_prob.detach() + target_entropy)).mean()
+                ent_coef_loss = -decision_mean(
+                    log_ent_coef * (log_prob.detach() + target_entropy), current_mask
+                )
                 if old_entropy_residuals:
                     # Match the same task weighting as the actor objective,
                     # normalized so adding old goals does not scale alpha's LR.
                     weight = actor_options.replay_loss_coef
                     residual = (
-                        (log_prob.detach() + target_entropy).mean()
+                        decision_mean(log_prob.detach() + target_entropy, current_mask)
                         + weight * torch.stack(old_entropy_residuals).mean()
                     ) / (1 + weight)
                     ent_coef_loss = -(log_ent_coef * residual).mean()
@@ -975,6 +1076,7 @@ def train_sac(
                     "total1": critic1_total_loss.detach().item(),
                     "total2": critic2_total_loss.detach().item(),
                     "actor": actor_loss.detach().item(),
+                    **({"actor_lr": opt_actor.param_groups[0]["lr"]} if ramp else {}),
                     "actor_current": actor_current.detach().item(),
                     "actor_replay": actor_replay.detach().item(),
                     "actor_replay_tasks": actor_replay_tasks,
@@ -1074,17 +1176,17 @@ def train_sac(
             success_streak += 1
         else:
             success_streak = 0
-        if enable_early_stop and success_streak >= early_stop_patience:
+        if not solved and success_streak >= early_stop_patience:
             solved = True
             min_steps = global_step
-            min_time = time.perf_counter() - start_time
+        if enable_early_stop and solved:
             logger.info(
                 f"Early stopping at step={global_step}, return={mean_return:.3f}, success={success_rate:.3f}, streak={success_streak}"
             )
             break
-    if min_steps is None:
-        min_steps = global_step
-        min_time = time.perf_counter() - start_time
+    min_time = time.perf_counter() - start_time
+    if selector is not None and admit_task:
+        selector.observe_completed_task(task_id)
     return SACResult(
         actor,
         critic,
@@ -1108,4 +1210,6 @@ def train_sac(
             "critic2": opt_critic2.state_dict(),
             "entropy": opt_ent_coef.state_dict() if opt_ent_coef else None,
         },
+        selector_state=selector.state_dict() if selector is not None else {},
+        replay_diagnostics=replay_diagnostics,
     )

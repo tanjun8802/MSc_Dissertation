@@ -6,7 +6,39 @@ from dataclasses import dataclass, fields
 import torch
 import torch.nn.functional as F
 
-from tbtrl.losses import CovarianceRegularizer
+from tbtrl.losses import CovarianceRegularizer, decision_mean
+
+
+@dataclass(frozen=True)
+class ActorLRRamp:
+    """Reduce the actor step at a task switch, then restore it linearly."""
+
+    start_factor: float
+    hold_updates: int
+    rise_updates: int
+
+    @classmethod
+    def from_dict(cls, values):
+        if not isinstance(values, dict) or set(values) != {f.name for f in fields(cls)}:
+            raise ValueError("actor_lr_ramp requires start_factor, hold_updates and rise_updates.")
+        return cls(**values)
+
+    def __post_init__(self):
+        if type(self.start_factor) not in (int, float) or not 0 < self.start_factor <= 1:
+            raise ValueError("actor_lr_ramp.start_factor must be in (0, 1].")
+        for name in ("hold_updates", "rise_updates"):
+            n = getattr(self, name)
+            if type(n) is not int or n < 1:
+                raise ValueError(f"actor_lr_ramp.{name} must be a positive integer.")
+
+    def rate(self, base_lr, update):
+        """One-based actor optimiser step within this task, excluding warmup."""
+        if update <= self.hold_updates:
+            return base_lr * self.start_factor
+        if update >= self.hold_updates + self.rise_updates:
+            return base_lr
+        fraction = (update - self.hold_updates) / self.rise_updates
+        return base_lr * (self.start_factor + fraction * (1 - self.start_factor))
 
 
 @dataclass(frozen=True)
@@ -57,13 +89,13 @@ class ActorTBTRLOptions:
         )
 
 
-def policy_objective(actor, critic, states, goals, alpha):
+def policy_objective(actor, critic, states, goals, alpha, *, mask=None):
     """Fresh reparameterized actions; caller freezes critic parameters, not dQ/da."""
     actions, log_prob, _ = actor.sample(states, goals)
     q = torch.minimum(
         critic.q1_forward(states, actions, goals), critic.q2_forward(states, actions, goals)
     )
-    return (alpha * log_prob - q).mean(), log_prob
+    return decision_mean(alpha * log_prob - q, mask), log_prob
 
 
 class ActorRegularizer:
@@ -129,7 +161,7 @@ class ActorRegularizer:
         return total, terms, statistics
 
 
-def policy_retention_kl(reference, actor, states, goals):
+def policy_retention_kl(reference, actor, states, goals, *, mask=None):
     """KL(previous policy || current policy); tanh is a shared bijection.
 
     Evaluate the analytic diagonal Gaussian KL before squashing, avoiding
@@ -140,7 +172,7 @@ def policy_retention_kl(reference, actor, states, goals):
     mean, log_std = actor(states, goals)
     old = torch.distributions.Normal(old_mean, old_log_std.exp())
     current = torch.distributions.Normal(mean, log_std.exp())
-    return torch.distributions.kl_divergence(old, current).sum(-1).mean()
+    return decision_mean(torch.distributions.kl_divergence(old, current).sum(-1), mask)
 
 
 def actor_gradient_statistics(components, parameters):

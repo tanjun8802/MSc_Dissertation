@@ -151,7 +151,8 @@ def audit_action_margins(sources, output, *, seeds=None, max_tasks=None, device=
                     or saved["seed"] != job["seed"]
                     or saved["task_id"] != job["task_id"]
                     or saved["mode"] != "sequential"
-                    or config.goals != manifest_config["goals"]
+                    or len(config.goals) <= job["task_id"]
+                    or config.goals != manifest_config["goals"][: len(config.goals)]
                     or config.environment != manifest_config["environment"]
                     or config.model != manifest_config["model"]
                     or config.training.get("gamma", 0.99)

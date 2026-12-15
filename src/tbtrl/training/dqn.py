@@ -9,14 +9,22 @@ from torch import nn, optim
 from tbtrl.evaluation import evaluate_policy
 from tbtrl.losses import (
     CovarianceRegularizer,
+    decision_mean,
     norm_penalty_loss_l1,
     norm_penalty_loss_l2,
     online_goal_separation_loss,
 )
+from tbtrl.models.goal_control import GoalQControl
 from tbtrl.random import set_seed
 from tbtrl.replay import ReplayBuffer
 from tbtrl.training.action_gap import advantage_target, validate_advantage_alpha
-from tbtrl.training.common import LossHistory, validate_training_options
+from tbtrl.training.common import (
+    LossHistory,
+    terminal_source_count,
+    validate_training_options,
+    validate_training_scalars,
+)
+from tbtrl.training.contrasts import PROBE_SIZE, discrete_contrasts
 from tbtrl.training.results import DQNResult
 from tbtrl.training.task_selection import KReplayOptions, TaskSelector
 
@@ -66,6 +74,9 @@ def train_dqn(
     k_replay=None,
     selector_state=None,
     advantage_alpha=0.0,
+    admit_task=True,
+    covariance_target_variance=1.0,
+    independent_exploration=False,
 ):
     """
     Functional factorised critic:
@@ -107,6 +118,9 @@ def train_dqn(
             normalize_embedding=False,
         )
     """
+    validate_training_scalars(locals())
+    if selector_state and k_replay is None:
+        raise ValueError("Restoring selector_state requires k_replay.")
     if q_network is None:
         raise ValueError("q_network must be provided.")
     if q_target_network is None:
@@ -160,11 +174,33 @@ def train_dqn(
     probe_inputs = None
     probe_reference = None
     soft_ball = not getattr(q_network, "uses_projection", True)
+    control = isinstance(q_network, GoalQControl)
+    if control and (
+        options is None
+        or options.selector != "random"
+        or options.weighting != "uniform"
+        or any(
+            (
+                sigreg_coef,
+                goal_separation_coef,
+                phi_raw_norm_coef,
+                psi_raw_norm_coef,
+                advantage_alpha,
+            )
+        )
+    ):
+        raise ValueError("DQN controls require random replay without TBTRL penalties.")
     if soft_ball and goal_separation_coef != 0:
         raise ValueError("Soft-ball DQN disables goal separation; set goal_separation_coef=0.")
+    if type(independent_exploration) is not bool:
+        raise ValueError("independent_exploration must be boolean")
+    # New comparisons pair epsilon coins even when K changes the replay RNG stream.
+    exploration = np.random.RandomState(seed) if independent_exploration else np.random
     set_seed(seed)
     env.action_space.seed(seed)
-    sigreg_loss = CovarianceRegularizer(sketch_dim=sketch_dim)
+    sigreg_loss = CovarianceRegularizer(
+        sketch_dim=sketch_dim, target_variance=covariance_target_variance
+    )
     loss_history = LossHistory(eval_freq)
     if replay_task_buffers is None:
         replay_task_buffers = {}
@@ -253,7 +289,7 @@ def train_dqn(
                     q_target_network, batch.obs, next_goal_batch
                 )
                 target = advantage_target(target, current_values, batch.actions, advantage_alpha)
-        return target
+        return target, rewards
 
     def factorised_q_from_batch(batch, batch_goal):
         action_onehot = action_onehot_from_batch(batch)
@@ -263,13 +299,31 @@ def train_dqn(
         return (phi * psi).sum(dim=-1, keepdim=True)
 
     def task_loss(batch, batch_goal):
-        target = moving_td_target(batch, batch_goal)
-        q_values = factorised_q_from_batch(batch, batch_goal)
+        target, rewards = moving_td_target(batch, batch_goal)
+        if control:
+            goals = goal_batch_for(batch_goal, len(batch.obs), batch.obs.device)
+            scores = q_network.q_val_for_argmax_action(batch.obs, goals)
+            q_values = scores.gather(1, batch.actions.long().view(-1, 1))
+        else:
+            q_values = factorised_q_from_batch(batch, batch_goal)
         if q_values.shape != target.shape:
             raise RuntimeError(
                 f"Q-values and targets have different shapes: {q_values.shape} vs {target.shape}."
             )
-        return F.mse_loss(q_values, target)
+        mask = None
+        if getattr(env, "mask_terminal_sources", False):
+            goals = goal_batch_for(batch_goal, len(batch.obs), batch.obs.device)
+            mask = env.decision_mask(batch.obs, goals)
+        td = (
+            F.mse_loss(q_values, target)
+            if mask is None
+            else decision_mean((q_values - target).square(), mask)
+        )
+        if control and q_network.kind == "simple-sf":
+            estimate = q_network.reward_prediction(batch.next_obs, goals)
+            reward_losses.append(decision_mean((estimate - rewards).square(), mask))
+            return td + reward_losses[-1]
+        return td
 
     def sigreg_phi_loss(batch):
         action_onehot = action_onehot_from_batch(batch)
@@ -288,7 +342,7 @@ def train_dqn(
     while global_step < total_steps:
         fraction = min(1.0, global_step / max(1, eps_decay_steps))
         epsilon = eps_start + fraction * (eps_end - eps_start)
-        if np.random.random() < epsilon:
+        if exploration.random_sample() < epsilon:
             action = env.action_space.sample()
         else:
             obs_single = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
@@ -332,13 +386,26 @@ def train_dqn(
                             dtype=torch.float32,
                             device=device,
                         )
-                        vectors = q_network.encode_goal(descriptors).cpu().numpy()
-                    _, geometry = selector.select(dict(zip(candidates, vectors)))
+                        embeddings = q_network.encode_goal(descriptors)
+                        vectors = embeddings.cpu().numpy()
+                        profiles = vectors
+                        if options.selector == "contrast":
+                            profiles = (
+                                discrete_contrasts(q_network, current_batch.obs, embeddings)
+                                .cpu()
+                                .numpy()
+                            )
+                    _, geometry = selector.select(dict(zip(candidates, profiles)))
+                    geometry["contrast_state_actions"] = (
+                        min(PROBE_SIZE, len(current_batch.obs)) * int(num_actions)
+                        if options.selector == "contrast"
+                        else 0
+                    )
                 else:
                     _, geometry = selector.select({})
-                geometry["mean_value_drift"] = 0.0
-                geometry["max_value_drift"] = 0.0
-                if candidates:
+                geometry["mean_value_drift"] = None if control else 0.0
+                geometry["max_value_drift"] = None if control else 0.0
+                if candidates and not control:
                     with torch.no_grad():
                         if probe_inputs is None:
                             source = replay_task_buffers[candidates[0]]
@@ -402,6 +469,7 @@ def train_dqn(
                     old_goal = task_goals[old_task_id]
                     replay_batches.append((old_task_id, old_goal, old_batch))
             regularised_goals = task_goals
+        reward_losses = []
         current_loss = task_loss(current_batch, goal)
         old_losses = []
         for old_task_id, old_goal, old_batch in replay_batches:
@@ -462,52 +530,56 @@ def train_dqn(
             dtype=torch.float32,
             device=device,
         )
-        raw_psi_all = q_network.goal_encoder(seen_goal_tensor)
-        norm_penalty = norm_penalty_loss_l2 if soft_ball else norm_penalty_loss_l1
-        psi_raw_norm_loss = norm_penalty(
-            raw_psi_all,
-            target_norm=q_network.psi_max_norm if soft_ball else q_network.psi_max_norm - 0.1,
-        )
-        actions = current_batch.actions.long().view(-1)
-        action_onehot = F.one_hot(actions, num_classes=q_network.num_actions).to(
-            dtype=current_batch.obs.dtype, device=current_batch.obs.device
-        )
-        sa_input = torch.cat([current_batch.obs, action_onehot], dim=-1)
-        if soft_ball and replay_batches:
-            sa_input = torch.cat(
-                [sa_input]
-                + [
-                    torch.cat([batch.obs, action_onehot_from_batch(batch)], dim=-1)
-                    for _, _, batch in replay_batches
-                ]
+        if control:
+            psi_raw_norm_loss = phi_raw_norm_loss = current_loss.new_zeros(())
+            radius_metrics = {}
+        else:
+            raw_psi_all = q_network.goal_encoder(seen_goal_tensor)
+            norm_penalty = norm_penalty_loss_l2 if soft_ball else norm_penalty_loss_l1
+            psi_raw_norm_loss = norm_penalty(
+                raw_psi_all,
+                target_norm=q_network.psi_max_norm if soft_ball else q_network.psi_max_norm - 0.1,
             )
-        raw_phi_current = q_network.sa_encoder(sa_input)
-        phi_raw_norm_loss = norm_penalty(
-            raw_phi_current,
-            target_norm=q_network.phi_max_norm if soft_ball else q_network.phi_max_norm - 0.1,
-        )
-        radius_metrics = {}
-        if soft_ball:
-            with torch.no_grad():
-                phi_norms = raw_phi_current.norm(dim=-1)
-                psi_norms = raw_psi_all.norm(dim=-1)
-                radius_metrics = dict(
-                    phi_norm_samples=len(phi_norms),
-                    phi_norm_mean=float(phi_norms.mean()),
-                    phi_norm_max=float(phi_norms.max()),
-                    psi_norm_mean=float(psi_norms.mean()),
-                    psi_norm_max=float(psi_norms.max()),
-                    phi_radius_excess_fraction=float(
-                        (phi_norms > q_network.phi_max_norm).float().mean()
-                    ),
-                    psi_radius_excess_fraction=float(
-                        (psi_norms > q_network.psi_max_norm).float().mean()
-                    ),
-                    phi_radius=q_network.phi_max_norm,
-                    psi_radius=q_network.psi_max_norm,
-                    norm_constraint="soft",
-                    norm_penalty="squared_excess",
+            actions = current_batch.actions.long().view(-1)
+            action_onehot = F.one_hot(actions, num_classes=q_network.num_actions).to(
+                dtype=current_batch.obs.dtype, device=current_batch.obs.device
+            )
+            sa_input = torch.cat([current_batch.obs, action_onehot], dim=-1)
+            if soft_ball and replay_batches:
+                sa_input = torch.cat(
+                    [sa_input]
+                    + [
+                        torch.cat([batch.obs, action_onehot_from_batch(batch)], dim=-1)
+                        for _, _, batch in replay_batches
+                    ]
                 )
+            raw_phi_current = q_network.sa_encoder(sa_input)
+            phi_raw_norm_loss = norm_penalty(
+                raw_phi_current,
+                target_norm=q_network.phi_max_norm if soft_ball else q_network.phi_max_norm - 0.1,
+            )
+            radius_metrics = {}
+            if soft_ball:
+                with torch.no_grad():
+                    phi_norms = raw_phi_current.norm(dim=-1)
+                    psi_norms = raw_psi_all.norm(dim=-1)
+                    radius_metrics = dict(
+                        phi_norm_samples=len(phi_norms),
+                        phi_norm_mean=float(phi_norms.mean()),
+                        phi_norm_max=float(phi_norms.max()),
+                        psi_norm_mean=float(psi_norms.mean()),
+                        psi_norm_max=float(psi_norms.max()),
+                        phi_radius_excess_fraction=float(
+                            (phi_norms > q_network.phi_max_norm).float().mean()
+                        ),
+                        psi_radius_excess_fraction=float(
+                            (psi_norms > q_network.psi_max_norm).float().mean()
+                        ),
+                        phi_radius=q_network.phi_max_norm,
+                        psi_radius=q_network.psi_max_norm,
+                        norm_constraint="soft",
+                        norm_penalty="squared_excess",
+                    )
         total_loss = (
             current_loss
             + replay_loss_coef * old_replay_loss
@@ -559,6 +631,7 @@ def train_dqn(
                     dict(
                         step=global_step,
                         **bounded_metrics,
+                        **terminal_source_count(env, ((g, b) for _, g, b in replay_batches)),
                         **geometry,
                         candidate_ids=selector.candidate_ids,
                         **radius_metrics,
@@ -571,7 +644,19 @@ def train_dqn(
                 "q_bound": None
                 if soft_ball
                 else float(q_network.phi_max_norm * q_network.psi_max_norm),
-                "td": current_loss.detach().item(),
+                "td": (current_loss - reward_losses[0] if reward_losses else current_loss)
+                .detach()
+                .item(),
+                **(
+                    {
+                        "reward_fit": reward_losses[0].detach().item(),
+                        "replay_reward_fit": torch.stack(reward_losses[1:]).mean().detach().item()
+                        if old_losses
+                        else 0.0,
+                    }
+                    if reward_losses
+                    else {}
+                ),
                 "replay": old_replay_loss.detach().item(),
                 "sigreg": current_sigreg.detach().item(),
                 "goal_separation": goal_separation_loss.detach().item(),
@@ -631,7 +716,7 @@ def train_dqn(
     min_time = time.perf_counter() - start_time
     with torch.no_grad():
         final_task_embedding = q_network.encode_goal(goal_tensor).squeeze(0).detach().cpu().numpy()
-    if selector is not None:
+    if selector is not None and admit_task:
         selector.observe_completed_task(task_id)
     return DQNResult(
         q_network,

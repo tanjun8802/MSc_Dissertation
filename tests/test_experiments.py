@@ -225,10 +225,34 @@ def test_notebook_defaults_and_explicit_diagnostic_entrypoints():
         notebook = nbformat.read(path, as_version=4)
         source = "\n".join(c.source for c in notebook.cells if c.cell_type == "code")
         if path.stem == "TBTRL_GridworldMaze_DQN_GapRegularisation":
-            assert "SMOKE = True" in source and "RUN_AUDIT = True" in source
+            # The committed result notebook was executed with the full budget.
+            assert "SMOKE = False" in source and "RUN_AUDIT = True" in source
             assert "audit_action_margins(" in source and "plot_gap_factorial(" in source
         elif path.stem == "TBTRL_GridworldMaze_DQN_PhiProbe":
             assert "SMOKE = False" in source and "run_phi_study(" in source
+        elif path.stem == "TBTRL_GridworldMaze_DecisionReplay":
+            for flag in (
+                "SMOKE",
+                "RUN_DQN",
+                "RUN_BOUNDED_SAC",
+                "RUN_ARRIVAL_PAIR",
+                "RUN_SWITCH",
+                "RUN_TEMPERATURE",
+                "REBUILD_HISTORICAL_AUDITS",
+            ):
+                assert f"{flag} = False" in source
+            assert "run_goal_stream(" in source and "export_seed(" in source
+            assert all(not c.outputs for c in notebook.cells if c.cell_type == "code")
+        elif path.stem.endswith("_Ablations"):
+            assert "SMOKE = False" in source and "RUN_EXPERIMENTS = False" in source
+            assert (
+                "run_study(" in source and "analyse_study(" in source and "export_plots(" in source
+            )
+            assert all(
+                c.execution_count is None and not c.outputs
+                for c in notebook.cells
+                if c.cell_type == "code"
+            )
         elif path.stem.endswith("Baseline_Study"):
             assert "SMOKE = True" in source and "on_task_end=DIAGNOSTICS" in source
         elif "MADE" not in path.stem and "PMO" not in path.stem:

@@ -36,8 +36,8 @@ class GlobalReplayMemory:
         self.recent = ReplayBuffer.view(self.storage, 0, recent_capacity)
         self.keep_fraction, self.similarity_threshold = keep_fraction, similarity_threshold
         self.max_groups = max_groups
-        if compression not in ("similarity", "capacity"):
-            raise ValueError("compression must be similarity or capacity.")
+        if compression not in ("similarity", "capacity", "per_goal"):
+            raise ValueError("compression must be similarity, capacity or per_goal.")
         self.compression = compression
         self.groups = {}  # representative task ID -> (start, stop) in storage
         self.task_groups = {}  # task ID -> representative task ID; no transition copies
@@ -88,18 +88,24 @@ class GlobalReplayMemory:
         if not len(self.recent):
             raise ValueError("Cannot archive an empty task.")
         reps = self.representatives
-        similarities = np.asarray(similarities)
-        if (
-            similarities.shape != (len(reps) + 1, len(reps) + 1)
-            or not np.isfinite(similarities).all()
-        ):
-            raise ValueError("Supply finite similarities for representatives plus current task.")
-        similarities = np.clip(similarities, -1, 1)
+        if self.compression == "per_goal":
+            if len(reps) >= self.max_groups:
+                raise ValueError("per_goal archive exceeded the configured group count.")
+        else:
+            similarities = np.asarray(similarities)
+            if (
+                similarities.shape != (len(reps) + 1, len(reps) + 1)
+                or not np.isfinite(similarities).all()
+            ):
+                raise ValueError(
+                    "Supply finite similarities for representatives plus current task."
+                )
+            similarities = np.clip(similarities, -1, 1)
         candidates = {group: np.arange(start, stop) for group, (start, stop) in self.groups.items()}
         count = max(1, int(len(self.recent) * self.keep_fraction))
         incoming = self.recent.chronological_indices()[-count:]
         group, merged_pair, similarity = task_id, None, None
-        if reps:
+        if reps and self.compression != "per_goal":
             best = int(np.argmax(similarities[-1, :-1]))
             similarity = float(similarities[-1, best])
             if similarity > self.similarity_threshold:

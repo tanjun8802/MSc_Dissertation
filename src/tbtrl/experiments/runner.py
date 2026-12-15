@@ -22,6 +22,7 @@ from tbtrl.environments.registry import make_environment
 from tbtrl.evaluation import evaluate_policy_metrics, make_policy, task_evaluation_seed
 from tbtrl.global_replay import GlobalReplayMemory
 from tbtrl.models.dqn import FactorisedQNetwork
+from tbtrl.models.goal_control import GoalQControl
 from tbtrl.models.sac import (
     FactorisedGaussianActor,
     FactorisedTwinCritic,
@@ -48,12 +49,13 @@ def _models(config, factory, device):
         if config.algorithm == "dqn":
             if not isinstance(env.action_space, gymnasium.spaces.Discrete):
                 raise ValueError("DQN requires Discrete actions.")
-            model = FactorisedQNetwork(obs_dim, env.action_space.n, goal_dim, **config.model).to(
-                device
+            network = (
+                FactorisedQNetwork
+                if config.critic_type == "factorised"
+                else partial(GoalQControl, kind=config.critic_type)
             )
-            target = FactorisedQNetwork(obs_dim, env.action_space.n, goal_dim, **config.model).to(
-                device
-            )
+            model = network(obs_dim, env.action_space.n, goal_dim, **config.model).to(device)
+            target = network(obs_dim, env.action_space.n, goal_dim, **config.model).to(device)
             target.load_state_dict(model.state_dict())
             return model, target
         if not isinstance(env.action_space, gymnasium.spaces.Box):
@@ -70,7 +72,8 @@ def _models(config, factory, device):
         critic_class = FactorisedTwinCritic if config.critic_type == "factorised" else MLPTwinCritic
         with preserve_rng_state() if config.independent_model_initialization else nullcontext():
             if config.independent_model_initialization:
-                set_seed(int(torch.initial_seed()) + 7919)
+                # A fresh analysis kernel may have a 64-bit PyTorch seed.
+                set_seed((int(torch.initial_seed()) + 7919) % 2**32)
             critic = critic_class(obs_dim, act_dim, goal_dim, **config.model).to(device)
             target = critic_class(obs_dim, act_dim, goal_dim, **config.model).to(device)
         target.load_state_dict(critic.state_dict())
@@ -92,6 +95,7 @@ def _train(
     memory=None,
     optimizer_state=None,
     selector_state=None,
+    admit_task=True,
 ):
     env = factory(goal=config.goals[task_id])
     common = dict(
@@ -103,6 +107,7 @@ def _train(
         make_env=factory,
         task_goals=goals,
         replay_task_buffers=buffers,
+        admit_task=admit_task,
         **settings,
     )
     if isinstance(memory, GlobalReplayMemory):
@@ -127,6 +132,7 @@ def _train(
             critic=models[1],
             critic_target=models[2],
             optimizer_state=optimizer_state,
+            selector_state=selector_state,
             **common,
         )
     finally:
@@ -157,6 +163,9 @@ def _memory(config, factory, device):
 
 
 def _archive_global(config, memory, result, task_id, goals, device):
+    if config.archive_compression == "per_goal":
+        memory.finish_task(task_id, None)
+        return
     # Only the bounded representative set is compared; no task-by-task N^2 matrix.
     ids = memory.representatives + [task_id]
     values = torch.as_tensor(
@@ -247,23 +256,6 @@ def _save_task(directory, result, config, seed, task_id, mode, evaluations):
     )
     if config.algorithm == "dqn":
         checkpoint = {"network": result.network.state_dict(), "target": result.target.state_dict()}
-        if getattr(result, "selector_state", {}):
-            state = result.selector_state
-            if mode == "recovery" and config.recovery_return_threshold is not None:
-                record["recovery_target"] = dict(
-                    metric="mean_return", value=config.recovery_return_threshold
-                )
-            record["bounded_replay"] = dict(
-                options=state["options"],
-                completed=state["completed"],
-                updates=state["updates"],
-                candidate_count=len(state["reservoir"]) + (state["newest"] is not None),
-                weighting_gradient_passes=state.get("gradient_passes", 0),
-            )
-            record["replay_diagnostics"] = result.replay_diagnostics
-            (directory / "replay-diagnostics.json").write_text(
-                json.dumps(result.replay_diagnostics, indent=2, allow_nan=False) + "\n"
-            )
     else:
         checkpoint = {
             "actor": result.actor.state_dict(),
@@ -291,6 +283,23 @@ def _save_task(directory, result, config, seed, task_id, mode, evaluations):
             (directory / "transfer-probes.json").write_text(
                 json.dumps(result.transfer_probes, indent=2, allow_nan=False) + "\n"
             )
+    if getattr(result, "selector_state", {}):
+        state = result.selector_state
+        if mode == "recovery" and config.recovery_return_threshold is not None:
+            record["recovery_target"] = dict(
+                metric="mean_return", value=config.recovery_return_threshold
+            )
+        record["bounded_replay"] = dict(
+            options=state["options"],
+            completed=state["completed"],
+            updates=state["updates"],
+            candidate_count=len(state["reservoir"]) + (state["newest"] is not None),
+            weighting_gradient_passes=state.get("gradient_passes", 0),
+        )
+        record["replay_diagnostics"] = result.replay_diagnostics
+        (directory / "replay-diagnostics.json").write_text(
+            json.dumps(result.replay_diagnostics, indent=2, allow_nan=False) + "\n"
+        )
     checkpoint.update(
         config=asdict(config), seed=seed, task_id=task_id, mode=mode, format_version=1
     )
@@ -610,6 +619,7 @@ def _run_experiment(
                     recovery_memory,
                     final_result.optimizer_state if config.carry_optimizer_state else None,
                     selector_state=deepcopy(getattr(final_result, "selector_state", {})),
+                    admit_task=False,
                 )
                 task_config = replace(config, training=settings)
                 evaluation = _evaluate(task_config, result, factory, seed)

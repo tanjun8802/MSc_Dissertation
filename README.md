@@ -13,6 +13,21 @@ retention on earlier tasks, and independent recovery from the final transferred
 model. The update rules come from the working dissertation trainers.
 See [the method](docs/method.md) for objectives and task-boundary behaviour.
 
+## Sequential transfer studies
+
+The [ablation protocol](docs/ablation-study.md) covers transfer, retention, regularisation,
+fixed-budget replay and [successor-feature comparisons](docs/comparator-evidence.md).
+Each notebook includes training, independent scoring and figure export.
+
+| Environment | Discrete actions | Continuous actions |
+|---|---|---|
+| Gridworld Maze | [DQN](experiments/working/TBTRL_GridworldMaze_DQN_Ablations.ipynb) | [SAC](experiments/working/TBTRL_GridworldMaze_SAC_Ablations.ipynb) |
+| FourRooms | [DQN](experiments/working/TBTRL_FourRooms_DQN_Ablations.ipynb) | [SAC](experiments/working/TBTRL_FourRooms_SAC_Ablations.ipynb) |
+
+These notebooks open in analysis mode. Set both `RUN_EXPERIMENTS` and `SMOKE` to
+`True` for a short four-goal check. Run one notebook at a time. The full budget
+requires an explicit training switch. Results stay under a separate run ID.
+
 ## Install and run
 
 Use Python 3.12 and [uv](https://docs.astral.sh/uv/) for the locked environment.
@@ -40,9 +55,20 @@ uv sync --locked --extra notebooks --group dev
 uv run jupyter lab experiments/working
 ```
 
-Select the environment's Python kernel. The eight maze/robotics notebooks default to full research training budgets;
-set `SMOKE = True` only for a short execution check. They invoke the same runner as the CLI,
-and use the shared trainer code. The two original Maze result notebooks are preserved as committed.
+Select the environment's Python kernel. Check the run switches before executing a notebook.
+Use `SMOKE = True` for a short execution check. The two original Maze result notebooks
+are preserved as committed.
+
+The [Maze decision replay notebook](experiments/working/TBTRL_GridworldMaze_DecisionReplay.ipynb)
+starts in analysis mode. For a short serial check, enable `SMOKE`, `RUN_DQN` and
+`RUN_BOUNDED_SAC` in a fresh kernel. New runs reveal one goal at a time to training
+and evaluation. The [replay study](docs/decision-replay.md) covers the resource limits,
+and the [archive transfer analysis](docs/archive-transfer.md) separates direct success
+from recovery through extra planning on stored transitions. The [policy loop audit](docs/policy-loops.md)
+checks one alternative action in discrete and continuous Maze. The [factor audit](docs/factor-drift.md)
+tests whether the final features could still express an earlier policy with another task vector.
+The [arrival readout](docs/arrival-readout.md) tests an alternative task vector based on
+past moves into the requested cell and derives constraints on the geometry of the two encoders.
 
 To test the actor extension, open
 [`TBTRL_GridworldMaze_SAC_FactorisedActor.ipynb`](experiments/working/TBTRL_GridworldMaze_SAC_FactorisedActor.ipynb).

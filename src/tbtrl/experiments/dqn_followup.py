@@ -66,7 +66,9 @@ def _probe_config(source, protocol):
         options = dict(config.training["k_replay"])
         options.update(max_tasks=0, sample_budget=0, selector="basis", weighting="uniform")
         config.recovery = dict(config.recovery, k_replay=options, replay_loss_coef=0)
-    return config.validate()
+    # Preserve the acquisition selector in the manifest for grouping recovery curves.
+    # The no-replay protocol uses a fresh disabled selector and never restores that state.
+    return config.validate(fresh_recovery_selector=protocol == "no-replay")
 
 
 def run_recovery_probe(
@@ -198,6 +200,7 @@ def run_recovery_probe(
                             settings,
                             memory,
                             selector_state=state,
+                            admit_task=False,
                         )
                         record = _save_task(
                             directory,

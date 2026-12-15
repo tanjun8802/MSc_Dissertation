@@ -34,7 +34,10 @@ with tempfile.TemporaryDirectory(prefix="tbtrl-notebooks-") as directory:
     os.environ["JUPYTER_PATH"] = str(work) + os.pathsep + os.environ.get("JUPYTER_PATH", "")
     os.environ["JUPYTER_RUNTIME_DIR"] = str(work / "runtime")
     cases = []
+    requested = set(sys.argv[1:])
     for path in sorted((root / "experiments/working").glob("*.ipynb")):
+        if requested and path.stem not in requested:
+            continue
         if path.stem == "TBTRL_GridworldMaze_DQN":
             print(f"{path.name}: use scripts/check_dqn_study.py", flush=True)
             continue
@@ -69,6 +72,8 @@ with tempfile.TemporaryDirectory(prefix="tbtrl-notebooks-") as directory:
             )
         else:
             cases.extend((path, variant, None) for variant in variants)
+    if missing := requested - {path.stem for path, _, _ in cases}:
+        raise ValueError(f"No runnable notebooks for {sorted(missing)}")
     for path, variant, experiment in cases:
         notebook = nbformat.read(path, as_version=4)
         nbformat.validate(notebook)
@@ -78,12 +83,20 @@ with tempfile.TemporaryDirectory(prefix="tbtrl-notebooks-") as directory:
                 assert "SMOKE = False" in cell.source
                 cell.source = cell.source.replace("SMOKE = False", "SMOKE = True")
                 cell.source += '\nDEVICE = "cpu"'
+                if path.stem == "TBTRL_GridworldMaze_DecisionReplay":
+                    cell.source += (
+                        "\nRUN_DQN = True\nRUN_BOUNDED_SAC = True\nRUN_ARRIVAL_PAIR = True"
+                    )
                 if (
                     path.stem.startswith("TBTRL_Fetch")
                     and os.environ.get("TBTRL_STUB_ROBOTICS_RENDER") == "1"
                 ):
                     cell.source += "\nimport numpy as np\nfrom tbtrl.environments.fetch import FixedStartFetch\nFixedStartFetch.render = lambda self: np.full((120, 640, 3), 100, dtype=np.uint8)"
                 cell.source += '\nfrom tbtrl.experiments.figure_style import FigureStyle\n_validation_style = FigureStyle(dpi=80, formats=("png",))'
+                if path.stem.endswith("_Ablations"):
+                    cell.source += (
+                        "\nRUN_EXPERIMENTS = True\nVERBOSE = True\nSTYLE = _validation_style"
+                    )
                 if experiment is not None:
                     cell.source = cell.source.replace(
                         'EXPERIMENT = "temperature_carry"', f'EXPERIMENT = "{experiment}"'
@@ -120,7 +133,32 @@ with tempfile.TemporaryDirectory(prefix="tbtrl-notebooks-") as directory:
         if path.stem.startswith("TBTRL_Fetch"):
             assert any("image/gif" in out.get("data", {}) for out in outputs)
             assert any("fixed start verified" in out.get("text", "") for out in outputs)
-        if experiment is not None:
+        if path.stem.endswith("_Ablations"):
+            layout = "fourrooms" if "FourRooms" in path.stem else "maze"
+            algorithm = "dqn" if "DQN" in path.stem else "sac"
+            study = (
+                work
+                / "runs/tbtrl-ablation-v1"
+                / f"{layout}-{algorithm}"
+                / "smoke/forward/reports/main/731"
+            )
+            report = json.loads((study / "report.json").read_text())
+            assert report["smoke"] and len(report["records"]) == 4
+            assert all(len(r["tasks"]) == 4 for r in report["records"])
+            assert len(list(study.glob("*.png"))) == 3
+            assert (study / "paired.csv").is_file()
+        elif path.stem == "TBTRL_GridworldMaze_DecisionReplay":
+            study = work / "runs/maze-decision-replay-v1/smoke"
+            assert len(list((study / "matched").glob("seed_*/*/audit/summary.json"))) == 4
+            assert len(list((study / "loops/stream").rglob("loop-summary.csv"))) == 1
+            assert len(list((study / "figures/stream").rglob("endpoints.csv"))) == 1
+            assert len(list((study / "figures/bounded-sac").rglob("paired-routes.png"))) == 1
+            assert len(list((study / "figures/arrival-study").rglob("routes.png"))) == 1
+            assert len(list((study / "arrival-study").glob("seed_*/*/incoming/task_*.json"))) == 6
+            for summary in (study / "matched").glob("seed_*/*/acquisition/summary.json"):
+                rows = json.loads(summary.read_text())
+                assert [r["observed_goal_count"] for r in rows] == [1, 2, 3, 4]
+        elif experiment is not None:
             run = next((work / "runs").glob(f"*-{experiment}-factorised_tbtrl-*"))
             probes = list(run.rglob("transfer-probes.json"))
             assert len(probes) == 6

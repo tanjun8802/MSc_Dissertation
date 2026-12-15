@@ -39,3 +39,5 @@ class SACResult:
     transfer_probes: list = field(default_factory=list)
     evaluation_details: list = field(default_factory=list)
     optimizer_state: dict = field(default_factory=dict)
+    selector_state: dict = field(default_factory=dict)
+    replay_diagnostics: list = field(default_factory=list)

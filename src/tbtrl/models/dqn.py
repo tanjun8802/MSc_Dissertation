@@ -52,6 +52,7 @@ class FactorisedQNetwork(nn.Module):
         phi_max_norm: float = 2.0,
         psi_max_norm: float = 5.0,
         embedding_constraint: str = "projected",
+        goal_negative_slope: float = 0.0,
     ):
         super().__init__()
         if obs_dim <= 0:
@@ -70,6 +71,8 @@ class FactorisedQNetwork(nn.Module):
             raise ValueError("psi_max_norm must be positive.")
         if embedding_constraint not in ("projected", "soft"):
             raise ValueError("embedding_constraint must be projected or soft.")
+        if type(goal_negative_slope) not in (float, int) or not 0 <= goal_negative_slope <= 1:
+            raise ValueError("goal_negative_slope must be in [0, 1].")
         self.embedding_constraint = embedding_constraint
         self.obs_dim = obs_dim
         self.num_actions = num_actions
@@ -85,7 +88,9 @@ class FactorisedQNetwork(nn.Module):
             nn.Linear(hidden_dim, rep_dim),
         )
         self.goal_encoder = nn.Sequential(
-            nn.Linear(goal_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, rep_dim)
+            nn.Linear(goal_dim, hidden_dim),
+            nn.LeakyReLU(float(goal_negative_slope)) if goal_negative_slope else nn.ReLU(),
+            nn.Linear(hidden_dim, rep_dim),
         )
 
     @property

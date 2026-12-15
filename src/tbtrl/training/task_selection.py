@@ -12,6 +12,7 @@ class KReplayOptions:
     max_tasks: int = 4
     sample_budget: int = 256
     selector: str = "basis"
+    canonical_order: bool = False
     candidate_capacity: int = 32
     refresh_updates: int = 100
     seed: int = 0
@@ -23,6 +24,8 @@ class KReplayOptions:
     weight_smoothing: float = 0.8
 
     def __post_init__(self):
+        if not isinstance(self.canonical_order, bool):
+            raise ValueError("k_replay.canonical_order must be boolean.")
         for name in ("max_tasks", "sample_budget", "candidate_capacity", "refresh_updates", "seed"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -31,7 +34,7 @@ class KReplayOptions:
             raise ValueError("k_replay needs refresh_updates >= 1 and candidate_capacity >= K, 1.")
         if (self.max_tasks == 0) != (self.sample_budget == 0):
             raise ValueError("K and sample_budget must both be zero or both positive.")
-        if self.selector not in ("basis", "random", "rotating"):
+        if self.selector not in ("basis", "random", "rotating", "balanced", "contrast"):
             raise ValueError("Unknown k_replay selector.")
         if self.weighting not in ("uniform", "interference"):
             raise ValueError("Unknown k_replay weighting.")
@@ -70,8 +73,12 @@ class TaskSelector:
         self.selected = []
         self.weights = []
         self.scores = {}
+        self.exposures = {}
         if state:
-            if state.get("version") != 1 or state["options"] != asdict(self.options):
+            if (
+                state.get("version") != 1
+                or KReplayOptions.from_dict(state["options"]) != self.options
+            ):
                 raise ValueError("Incompatible bounded replay selector state.")
             for name in (
                 "reservoir",
@@ -85,6 +92,7 @@ class TaskSelector:
             ):
                 setattr(self, name, deepcopy(state[name]))
             self.gradient_passes = state.get("gradient_passes", 0)
+            self.exposures = deepcopy(state.get("exposures", {}))
             self.admission_rng.bit_generator.state = deepcopy(state["admission_rng"])
             self.selection_rng.bit_generator.state = deepcopy(state["selection_rng"])
 
@@ -106,10 +114,38 @@ class TaskSelector:
         self.newest = int(task_id)
         self.completed += 1
 
+    def _balanced(self, ids, unit, count):
+        """Equalise refresh counts, using residual contrast for within-tier diversity."""
+        if set(self.exposures) != set(ids):
+            self.exposures = dict.fromkeys(ids, 0)
+        residual = unit.copy()
+        chosen = []
+        for _ in range(count):
+            remaining = [j for j in range(len(ids)) if j not in chosen]
+            least = min(self.exposures[ids[j]] for j in remaining)
+            tier = [j for j in remaining if self.exposures[ids[j]] == least]
+            if self.options.selector == "contrast":
+                lengths = np.linalg.norm(residual[tier], axis=1)
+                tier = [
+                    j
+                    for j, length in zip(tier, lengths)
+                    if length >= lengths.max() - self.options.rank_tolerance
+                ]
+            pivot = int(self.selection_rng.choice(tier))
+            chosen.append(pivot)
+            self.exposures[ids[pivot]] += 1
+            norm = np.linalg.norm(residual[pivot])
+            if norm > self.options.rank_tolerance:
+                direction = residual[pivot] / norm
+                for _ in range(2):
+                    residual -= (residual @ direction)[:, None] * direction
+        return chosen
+
     def select(self, vectors):
         ids = sorted(vectors)
         count = min(self.options.max_tasks, self.options.sample_budget, len(ids))
         if not ids or not count:
+            self.exposures = {}
             self.selected, self.weights, self.scores = [], [], {}
             return [], dict(rank=0, max_residual=0.0, max_coefficient=0.0, condition=1.0)
         values = np.asarray([vectors[i] for i in ids], dtype=np.float64)
@@ -125,6 +161,8 @@ class TaskSelector:
             indices = self.selection_rng.choice(len(ids), count, replace=False).tolist()
         elif self.options.selector == "rotating":
             indices = order[:count]
+        elif self.options.selector in ("balanced", "contrast"):
+            indices = self._balanced(ids, unit, count)
         else:
             residual = unit.copy()
             indices = []
@@ -153,6 +191,11 @@ class TaskSelector:
             max_raw_norm=float(norms.max()),
         )
         self.selected = [ids[i] for i in indices]
+        if self.options.canonical_order:
+            # Equal subsets must assign the same replay RNG draws to the same goals.
+            self.selected.sort()
+        if self.exposures:
+            metrics["refresh_exposures"] = [self.exposures[i] for i in ids]
         self.scores = {i: self.scores.get(i, 0.0) for i in self.selected}
         self.weights = [1.0 / count] * count
         self.refreshes += 1
@@ -162,6 +205,12 @@ class TaskSelector:
         if not ids:
             return []
         quotient, remainder = divmod(self.options.sample_budget, len(ids))
+        if self.options.canonical_order:
+            # Do not always give the lowest IDs the spare samples.
+            start = (self.refreshes - 1) % len(ids)
+            return [
+                quotient + ((index - start) % len(ids) < remainder) for index in range(len(ids))
+            ]
         return [quotient + (index < remainder) for index in range(len(ids))]
 
     def update_weights(self, current_gradient, old_gradients):
@@ -208,6 +257,7 @@ class TaskSelector:
                 selected=self.selected,
                 weights=self.weights,
                 scores=self.scores,
+                exposures=self.exposures,
                 admission_rng=self.admission_rng.bit_generator.state,
                 selection_rng=self.selection_rng.bit_generator.state,
             )

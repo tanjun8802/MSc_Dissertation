@@ -10,16 +10,35 @@ def task_evaluation_seed(seed, task_id):
 
 
 def evaluate_policy_metrics(
-    env, policy_fn, goal=None, episodes=8, seed=0, *, success_metric="ever", hold_steps=10
+    env,
+    policy_fn,
+    goal=None,
+    episodes=8,
+    seed=0,
+    *,
+    success_metric="ever",
+    hold_steps=10,
+    start_positions=None,
+    on_episode_start=None,
 ):
-    """Reach, final-position and sustained end-of-episode success on the same rollouts."""
+    """Evaluate sampled or fixed starts. Stateful policies can pass an episode reset callback."""
     if episodes < 1 or hold_steps < 1:
         raise ValueError("episodes and hold_steps must be positive.")
     if success_metric not in ("ever", "final", "hold"):
         raise ValueError("success_metric must be ever, final or hold.")
+    if start_positions is not None and len(start_positions) != episodes:
+        raise ValueError("Expected a start position for every evaluation episode.")
     returns, lengths, ever, final, hold, distances = [], [], [], [], [], []
     for episode in range(episodes):
-        obs, _ = env.reset(seed=seed + episode)
+        if on_episode_start is not None:
+            on_episode_start()
+        if start_positions is None:
+            obs, _ = env.reset(seed=seed + episode)
+        else:
+            start = start_positions[episode]
+            obs, _ = env.reset(seed=seed + episode, options={"start_position": start})
+            if not np.array_equal(obs, start):
+                raise ValueError("Evaluation environment did not use the requested start position.")
         total, successes = 0.0, []
         while True:
             obs, reward, terminated, truncated, info = env.step(policy_fn(obs))
@@ -45,6 +64,8 @@ def evaluate_policy_metrics(
         final_distance=float(np.mean(distances)),
     )
     result["success_rate"] = result[f"{success_metric}_success_rate"]
+    if start_positions is not None:
+        result["success_by_start"] = dict(ever=ever, final=final, hold=hold)[success_metric]
     return result
 
 

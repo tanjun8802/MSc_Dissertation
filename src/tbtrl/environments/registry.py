@@ -30,7 +30,34 @@ def load_layout(name):
     return json.loads(files("tbtrl.environments").joinpath(f"{name}_layout.json").read_text())
 
 
-class DiscreteGoalMaze(maze_discrete.MazeGoalWrapper):
+class _DecisionStates:
+    """Keep explicit diagnostic starts, condition ordinary resets on a live state."""
+
+    def __init__(self, *args, exclude_goal_starts=False, mask_terminal_sources=False, **kwargs):
+        if type(exclude_goal_starts) is not bool or type(mask_terminal_sources) is not bool:
+            raise ValueError("Decision-state options must be boolean.")
+        self.exclude_goal_starts = exclude_goal_starts
+        self.mask_terminal_sources = mask_terminal_sources
+        super().__init__(*args, **kwargs)
+
+    def _reset_position(self, seed, options):
+        obs, info = self.env.reset(seed=seed, options=options)
+        if self.exclude_goal_starts and not {"start_position", "start_pos"}.intersection(options):
+            for _ in range(1024):
+                if self.goal_distance(obs, self.goal_position) > getattr(self, "goal_radius", 0):
+                    break
+                # Continue the same seeded stream. Rejected samples are not episodes.
+                obs, info = self.env.reset(options=options)
+            else:
+                raise ValueError("Cannot sample a start outside the goal.")
+        return obs, info
+
+    def decision_mask(self, states, goals):
+        radius = getattr(self, "goal_radius", 0.0)
+        return torch.linalg.vector_norm(states - goals, dim=-1) > radius
+
+
+class DiscreteGoalMaze(_DecisionStates, maze_discrete.MazeGoalWrapper):
     def relabel_transitions(self, batch, goal):
         """Recompute rewards and goal termination for shared task buffers.
 
@@ -59,7 +86,7 @@ class DiscreteGoalMaze(maze_discrete.MazeGoalWrapper):
         return float(np.linalg.norm(np.asarray(observation) - goal))
 
 
-class ContinuousGoalMaze(maze.MazeGoalWrapper):
+class ContinuousGoalMaze(_DecisionStates, maze.MazeGoalWrapper):
     def relabel_transitions(self, batch, goal):
         """Goal-dependent rewards/termination in raw coordinates, on the batch device.
 
@@ -100,12 +127,16 @@ def _discrete(
     goal_reward=1.0,
     step_reward=0.0,
     wall_penalty=-0.1,
+    exclude_goal_starts=False,
+    mask_terminal_sources=False,
 ):
     base = maze_discrete.MazeGridWorld(
         load_layout(layout), start=start, max_episode_steps=max_horizon
     )
     return DiscreteGoalMaze(
         base,
+        exclude_goal_starts=exclude_goal_starts,
+        mask_terminal_sources=mask_terminal_sources,
         goal_position=goal,
         slip_prob=slip_prob,
         reward_mode=reward_mode,
@@ -137,6 +168,8 @@ def _continuous(
     movement_bonus_coef=0.01,
     movement_bonus_power=0.5,
     gamma=0.99,
+    exclude_goal_starts=False,
+    mask_terminal_sources=False,
 ):
     base = maze.MazeGridWorld(
         load_layout(layout),
@@ -149,6 +182,8 @@ def _continuous(
     )
     return ContinuousGoalMaze(
         base,
+        exclude_goal_starts=exclude_goal_starts,
+        mask_terminal_sources=mask_terminal_sources,
         goal_position=goal,
         slip_prob=slip_prob,
         reward_mode=reward_mode,

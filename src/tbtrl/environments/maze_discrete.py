@@ -335,12 +335,15 @@ class MazeGoalWrapper(gym.Wrapper):
         shaping = self.gamma * phi_sp - phi_s
         return base_r + shaping
 
+    def _reset_position(self, seed, options):
+        return self.env.reset(seed=seed, options=options)
+
     def reset(self, *, seed=None, options=None):
         options = options or {}
         if "goal_position" in options:
             self.set_goal_position(options["goal_position"])
 
-        obs, info = self.env.reset(seed=seed, options=options)
+        obs, info = self._reset_position(seed, options)
         self._sync_goal_to_env()
         self._update_coverage_on_reset(obs)
 

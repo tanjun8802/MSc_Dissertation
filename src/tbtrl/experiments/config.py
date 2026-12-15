@@ -43,9 +43,11 @@ class ExperimentConfig:
     post_eval_episodes: int | None = None
     study_overrides: dict = field(default_factory=dict)
 
-    def validate(self):
+    def validate(self, *, fresh_recovery_selector=False):
+        from tbtrl.training.common import validate_training_scalars
         from tbtrl.training.dqn import train_dqn
         from tbtrl.training.sac import train_sac
+        from tbtrl.training.task_selection import KReplayOptions
 
         if not isinstance(self.study_overrides, dict) or set(self.study_overrides) - {
             "exploration",
@@ -62,13 +64,17 @@ class ExperimentConfig:
                 ):
                     raise ValueError("Unknown or recursive study config override.")
 
-        if self.critic_type not in ("factorised", "mlp"):
-            raise ValueError("critic_type must be factorised or mlp.")
-        if self.archive_compression not in ("similarity", "capacity"):
-            raise ValueError("archive_compression must be similarity or capacity.")
+        if self.critic_type not in ("factorised", "mlp", "uvfa", "simple-sf"):
+            raise ValueError("Unknown critic_type.")
+        if self.archive_compression not in ("similarity", "capacity", "per_goal"):
+            raise ValueError("Unknown archive_compression.")
+        if self.archive_compression == "per_goal" and (
+            self.replay_mode != "global" or len(self.goals) > self.replay_max_groups
+        ):
+            raise ValueError("per_goal requires a global group slot per task.")
         if self.critic_type == "mlp":
-            if self.algorithm != "sac" or self.replay_mode == "global":
-                raise ValueError("MLP critic controls require SAC with per_task replay.")
+            if self.algorithm != "sac":
+                raise ValueError("MLP critic controls require SAC.")
             for phase in ({}, self.scratch, self.first_task, self.recovery):
                 settings = dict(self.training, **phase)
                 if any(
@@ -144,7 +150,7 @@ class ExperimentConfig:
         if self.recovery_threshold is not None and not 0 <= self.recovery_threshold <= 1:
             raise ValueError("recovery_threshold must be a success rate in [0, 1].")
         from tbtrl.models.sac import FactorisedGaussianActor
-        from tbtrl.training.actor import ActorTBTRLOptions
+        from tbtrl.training.actor import ActorLRRamp, ActorTBTRLOptions
 
         if self.entropy_transfer not in ("reset", "carry"):
             raise ValueError("entropy_transfer must be reset or carry.")
@@ -170,6 +176,8 @@ class ExperimentConfig:
                 f"Unknown actor model settings: {sorted(set(self.actor_model) - actor_keys)}"
             )
         for settings in (self.training, self.scratch, self.first_task, self.recovery):
+            if settings.get("actor_lr_ramp") is not None:
+                ActorLRRamp.from_dict(settings["actor_lr_ramp"])
             if settings.get("actor_tbtrl") is not None:
                 actor_options = ActorTBTRLOptions.from_dict(settings["actor_tbtrl"])
                 if actor_options.needs_factors and self.actor_type != "factorised":
@@ -186,6 +194,7 @@ class ExperimentConfig:
             "task_goals",
             "optimizer_state",
             "selector_state",
+            "admit_task",
             "replay_task_buffers",
             "current_buffer",
             "q_network",
@@ -197,23 +206,79 @@ class ExperimentConfig:
             "obs_dim",
             "action_dim",
         }
-        allowed = set(inspect.signature(trainer).parameters) - owned
+        parameters = inspect.signature(trainer).parameters
+        allowed = set(parameters) - owned
+        defaults = {name: parameters[name].default for name in allowed}
         for settings in (self.training, self.scratch, self.first_task, self.recovery):
             unknown = set(settings) - allowed
             if unknown:
                 raise ValueError(f"Unknown or runner-owned training settings: {sorted(unknown)}")
-        for phase in ({}, self.scratch, self.first_task, self.recovery):
+        training_selector = None
+        for name, phase in (
+            ("training", {}),
+            ("scratch", self.scratch),
+            ("first_task", self.first_task),
+            ("recovery", self.recovery),
+        ):
             settings = dict(self.training, **phase)
+            validate_training_scalars(defaults | settings)
             if self.algorithm == "dqn":
                 from tbtrl.training.action_gap import validate_advantage_alpha
 
                 validate_advantage_alpha(settings.get("advantage_alpha", 0.0))
-            if settings.get("k_replay") is not None:
-                from tbtrl.training.task_selection import KReplayOptions
-
-                KReplayOptions.from_dict(settings["k_replay"])
-                if self.algorithm != "dqn" or self.replay_mode != "global":
-                    raise ValueError("k_replay requires DQN with global replay.")
+            raw = settings.get("k_replay")
+            options = KReplayOptions.from_dict(raw) if raw is not None else None
+            if (
+                self.critic_type == "mlp"
+                and self.replay_mode == "global"
+                and (
+                    self.archive_compression != "per_goal"
+                    or options is None
+                    or options.selector != "random"
+                )
+            ):
+                raise ValueError("MLP critic controls require random per_goal global replay.")
+            if self.critic_type in ("uvfa", "simple-sf"):
+                if (
+                    self.algorithm != "dqn"
+                    or self.archive_compression != "per_goal"
+                    or options is None
+                    or options.selector != "random"
+                    or options.weighting != "uniform"
+                    or set(self.model) != {"hidden_dim", "rep_dim"}
+                    or any(
+                        (defaults | settings).get(k, 0)
+                        for k in (
+                            "sigreg_coef",
+                            "goal_separation_coef",
+                            "phi_raw_norm_coef",
+                            "psi_raw_norm_coef",
+                            "advantage_alpha",
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "DQN controls require random per_goal replay and no TBTRL penalties."
+                    )
+            # TaskSelector restores the full set of resolved options from its checkpoint.
+            # Only the standalone DQN no-replay probe starts recovery with fresh storage.
+            fresh_probe = (
+                name == "recovery"
+                and fresh_recovery_selector
+                and self.algorithm == "dqn"
+                and options is not None
+                and options.max_tasks == 0
+                and settings.get("replay_loss_coef") == 0
+            )
+            if name == "training":
+                training_selector = options
+            elif name != "scratch" and not fresh_probe and options != training_selector:
+                raise ValueError(f"{name} must use the same k_replay options as training.")
+            if options is not None:
+                if self.replay_mode != "global":
+                    raise ValueError("k_replay requires global replay.")
+                if self.algorithm == "sac" and options.weighting != "uniform":
+                    raise ValueError("Bounded SAC supports uniform weighting only.")
                 if self.replay_schedule != "constant" or settings.get("replay_ratio", 0.5) != 0:
                     raise ValueError(
                         "k_replay requires constant replay_schedule and replay_ratio=0."
@@ -276,6 +341,9 @@ def load_config(path):
 def training_settings(config, mode, task_id):
     """Resolve the original notebook's phase/task overrides in one audited place."""
     settings = dict(config.training, eval_episodes=config.eval_episodes)
+    # Only new sequential tasks inherit the ramp. Other phases can opt in explicitly.
+    if mode != "sequential" or task_id == 0:
+        settings.pop("actor_lr_ramp", None)
     if mode == "scratch":
         settings.update(config.scratch)
     else:
