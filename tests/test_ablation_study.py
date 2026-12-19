@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,9 +13,11 @@ import torch
 from tbtrl.environments.registry import make_environment
 from tbtrl.evaluation import evaluate_policy_metrics
 from tbtrl.experiments.ablation_plots import export_plots
-from tbtrl.experiments.ablation_study import Study, _check_curve, _score, analyse_study, run_study
+from tbtrl.experiments.ablation_study import Study, _check_curve, analyse_study, run_study
 from tbtrl.experiments.checkpoints import load_policy
+from tbtrl.experiments.config import load_config
 from tbtrl.experiments.dqn_ablation import DQN_MODES, dqn_config
+from tbtrl.experiments.dqn_followup import configure_followup
 from tbtrl.experiments.figure_style import FigureStyle
 from tbtrl.experiments.goal_stream import run_goal_stream
 from tbtrl.experiments.sac_ablation import sac_config
@@ -32,6 +35,39 @@ DEVICES = [
         ),
     ),
 ]
+
+
+def test_maze_main_reproduces_fixed_budget_followup(tmp_path):
+    config_dir = Path(__file__).resolve().parents[1] / "configs"
+    previous = configure_followup(
+        load_config(config_dir / "tbtrl_gridworldmaze_dqn_followup.json"), k_values=(4,)
+    )
+    study = Study(tmp_path, "maze", "dqn", seeds=(42, 123, 456))
+    cases = {
+        "tbtrl": "random-k4",
+        "fine-tune": "fine-tuning",
+        "scratch": "scratch",
+        "basis": "basis-k4",
+    }
+    for arm, case in cases.items():
+        for seed in study.seeds:
+            expected = previous[case].to_dict()
+            actual = study.config(arm, seed).to_dict()
+            assert actual == expected | {"seeds": [seed], "name": actual["name"]}
+    assert set(study.arms) == set(cases)
+    reference = study.config("tbtrl", 42)
+    assert reference.training["k_replay"] == dict(
+        max_tasks=4,
+        sample_budget=256,
+        selector="random",
+        weighting="uniform",
+        candidate_capacity=32,
+        refresh_updates=100,
+        seed=0,
+    )
+    assert not reference.environment_options.get("exclude_goal_starts", False)
+    assert not reference.environment_options.get("mask_terminal_sources", False)
+    assert reference.eval_episodes == reference.post_eval_episodes == 8
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -57,7 +93,11 @@ def test_covariance_target_and_masked_gradient(device):
 @pytest.mark.parametrize("which", ["sac", "dqn"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_relabel_mask_keeps_incoming_edges_and_excludes_goal_resets(which, device):
-    cfg = (dqn_config if which == "dqn" else sac_config)("maze", "tbtrl", 7, smoke=True)
+    cfg = (
+        dqn_config("maze", "live-only", 7, smoke=True)
+        if which == "dqn"
+        else sac_config("maze", "tbtrl", 7, smoke=True)
+    )
     goal = cfg.goals[0]
     with closing(make_environment(cfg.environment, goal, **cfg.environment_options)) as env:
         assert np.array_equal(env.reset(options={"start_position": goal})[0], goal)
@@ -98,6 +138,13 @@ def test_separate_simple_sf_gradient_paths(device):
 @pytest.mark.parametrize("layout", ["maze", "fourrooms"])
 def test_matched_horizons_and_independent_arms(layout):
     base = dqn_config(layout, "tbtrl", 42)
+    assert base.model["embedding_constraint"] == "projected"
+    assert base.archive_compression == "similarity"
+    assert base.task_seed_stride == 0
+    assert base.training["sigreg_coef"] == 0.01
+    assert base.training["goal_separation_coef"] == 0.04
+    assert base.training["phi_raw_norm_coef"] == base.training["psi_raw_norm_coef"] == 0.0002
+    configs = []
     for arm in DQN_MODES:
         cfg = dqn_config(layout, arm, 42, reverse=True)
         assert cfg.goals == base.goals[::-1]
@@ -105,15 +152,49 @@ def test_matched_horizons_and_independent_arms(layout):
         assert cfg.training["k_replay"]["sample_budget"] == (
             0 if arm in ("scratch", "fine-tune") or arm.endswith("-ft") else 256
         )
-        assert cfg.environment_options["exclude_goal_starts"]
-        assert cfg.environment_options["mask_terminal_sources"] != arm.endswith("unmasked")
-    for key in ("phi", "psi"):
-        dropped = dqn_config(layout, "no-" + key, 42)
-        assert dropped.training == base.training | {key + "_raw_norm_coef": 0.0}
-    assert dqn_config(layout, "scaled", 42).training == dqn_config(
-        layout, "identity", 42
-    ).training | {"covariance_target_variance": 1 / 32}
-    assert base.model["embedding_constraint"] == "soft"
+        assert cfg.environment_options.get("exclude_goal_starts", False) == (
+            arm in {"exclude-starts", "live-only"}
+        )
+        assert cfg.environment_options.get("mask_terminal_sources", False) == (
+            arm in {"masked", "per-goal-masked", "live-only"}
+        )
+        if arm not in ("sf", "sf-gpi", "spectral-sf"):
+            options = cfg.to_dict()
+            options.pop("name")
+            assert (DQN_MODES[arm], options) not in configs, arm
+            configs.append((DQN_MODES[arm], options))
+    for arm, change in {
+        "no-phi": {"phi_raw_norm_coef": 0.0},
+        "no-psi": {"psi_raw_norm_coef": 0.0},
+        "no-sigreg": {"sigreg_coef": 0.0},
+        "no-separation": {"goal_separation_coef": 0.0},
+        "scaled": {"covariance_target_variance": 1 / 32},
+        "gap": {"advantage_alpha": 0.5},
+        "independent": {"independent_exploration": True},
+    }.items():
+        variant = dqn_config(layout, arm, 42)
+        assert variant.to_dict() == base.to_dict() | dict(
+            name=variant.name, training=base.training | change
+        )
+    per_goal = dqn_config(layout, "per-goal", 42)
+    assert per_goal.to_dict() == base.to_dict() | dict(
+        name=per_goal.name, archive_compression="per_goal"
+    )
+    projected = dqn_config(layout, "no-regularisers", 42)
+    raw = dqn_config(layout, "soft-bare", 42)
+    assert raw.to_dict() == projected.to_dict() | dict(
+        name=raw.name, model=projected.model | {"embedding_constraint": "soft"}
+    )
+    for key in ("phi_raw_norm_coef", "psi_raw_norm_coef", "goal_separation_coef", "sigreg_coef"):
+        assert raw.training[key] == 0
+    for arm in ("uvfa", "simple-sf"):
+        for suffix in ("", "-ft"):
+            matched = dqn_config(layout, "factorised-bare" + suffix, 42)
+            control = dqn_config(layout, arm + suffix, 42)
+            assert control.to_dict() == matched.to_dict() | dict(
+                name=control.name, model=control.model, critic_type=arm
+            )
+            assert control.archive_compression == "per_goal"
     sac = sac_config(layout, "scaled-both", 42)
     assert (
         sac.training["covariance_target_variance"]
@@ -148,10 +229,84 @@ def test_budget_and_censoring(tmp_path):
         Study(tmp_path, "maze", "dqn", seeds=(1, 1))
 
 
+def test_dqn_pilot_extends_into_main_without_retraining(tmp_path):
+    pilot = Study(tmp_path, "maze", "dqn", ("baseline",), seeds=(42,), smoke=True, goal_limit=3)
+    main = replace(pilot, groups=("main",), goal_limit=None)
+    assert pilot.directory == main.directory
+    assert pilot.report != replace(pilot, goal_limit=None).report
+    assert pilot.workload()["training_interactions"] == 3 * 24
+    for invalid in (True, 1, 5):
+        with pytest.raises(ValueError, match="goal_limit"):
+            replace(pilot, goal_limit=invalid)
+    run_study(pilot)
+    before = analyse_study(pilot)
+    assert before["summary"][0]["post_first"] == 2
+    first = pilot.directory / "seed_42/tbtrl/seed_42/sequential/task_0/checkpoint.pt"
+    mtime = first.stat().st_mtime_ns
+    run_study(main)
+    after = analyse_study(main)
+    assert after["records"][0]["tasks"][:3] == before["records"][0]["tasks"]
+    assert first.stat().st_mtime_ns == mtime
+    assert len(after["records"][0]["tasks"]) == 4
+    assert (pilot.report / "report.json").exists()
+
+
+def test_projection_panel_reports_matched_controls(tmp_path):
+    study = Study(tmp_path, "maze", "dqn", ("projection",), smoke=True, goal_limit=2)
+    run_study(study)
+    report = analyse_study(study)
+    rows = {r["control"]: r for r in report["paired"]}
+    assert rows["soft-bare"]["reference"] == "no-regularisers"
+    assert rows["soft"]["reference"] == "soft-bare"
+    summary = {r["arm"]: r for r in report["summary"]}
+    assert rows["soft-bare"]["retention_difference"] == (
+        summary["no-regularisers"]["old_final"] - summary["soft-bare"]["old_final"]
+    )
+
+
+def test_combining_panels_reuses_training_and_keeps_each_comparison(tmp_path):
+    study = Study(tmp_path, "maze", "dqn", ("architecture", "successors"), smoke=True, goal_limit=2)
+    run_study(study)
+    combined = analyse_study(study)
+    assert sum(r["arm"] == "simple-sf" for r in combined["records"]) == 1
+    for group in study.groups:
+        individual = analyse_study(replace(study, groups=(group,)))
+        assert all(row in combined["paired"] for row in individual["paired"])
+
+
+def test_selector_ablation_preserves_the_common_prefix(tmp_path):
+    study = Study(tmp_path, "maze", "dqn", ("replay",), seeds=(42,), smoke=True)
+    arms = ("canonical", "canonical-basis", "balanced", "contrast")
+    assert set(arms) <= set(study.arms)
+    run_study(study)
+    pairs = analyse_study(study)["paired"]
+    assert all(p["reference"] == "canonical" for p in pairs if p["control"] in arms[1:])
+    # Smoke K=2. All four selectors must replay the same IDs in the same order
+    # for the first three goals, before the cap can exclude an objective.
+    for i in range(3):
+        checkpoints = [
+            torch.load(
+                study.directory / f"seed_42/{arm}/seed_42/sequential/task_{i}/checkpoint.pt",
+                map_location="cpu",
+                weights_only=True,
+            )
+            for arm in arms
+        ]
+        for key in ("network", "target"):
+            for name, value in checkpoints[0][key].items():
+                assert all(torch.equal(value, c[key][name]) for c in checkpoints[1:])
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
     "algorithm,arm",
-    [("dqn", "simple-sf"), ("sac", "mlp-sac"), ("sac", "scaled-both"), ("sac", "policy-kl")],
+    [
+        ("dqn", "tbtrl"),
+        ("dqn", "simple-sf"),
+        ("sac", "mlp-sac"),
+        ("sac", "scaled-both"),
+        ("sac", "policy-kl"),
+    ],
 )
 def test_four_goals_historical_replay_and_fresh_checkpoint_load(tmp_path, algorithm, arm, device):
     study = Study(tmp_path, "fourrooms", algorithm, smoke=True)
@@ -159,9 +314,13 @@ def test_four_goals_historical_replay_and_fresh_checkpoint_load(tmp_path, algori
     rows = run_goal_stream(cfg, tmp_path, device=device, verbose=False)
     assert [r["observed_goal_count"] for r in rows] == [1, 2, 3, 4]
     assert all(
-        len(x["selected_tasks"]) == 2 and x["replay_samples"] == 8 and x["terminal_sources"] == 0
+        len(x["selected_tasks"]) == 2
+        and x["replay_samples"] == 8
+        and 0 <= x["terminal_sources"] <= 8
         for x in rows[-1]["replay_diagnostics"]
     )
+    if algorithm == "sac":
+        assert all(x["terminal_sources"] == 0 for x in rows[-1]["replay_diagnostics"])
     checkpoint = tmp_path / "seed_731/sequential/task_3/checkpoint.pt"
     with preserve_rng_state():
         torch.manual_seed(2**52 + 777)
@@ -174,6 +333,10 @@ def test_discrete_panel_restore_export_and_tamper(tmp_path, monkeypatch):
     run_study(study)
     result = analyse_study(study)
     assert len(result["paired"]) == 3
+    for record, summary in zip(result["records"], result["summary"], strict=True):
+        assert summary["first_success"] == record["tasks"][0]["routes"][0]
+        assert summary["peak_abs_q"] == max(t["max_abs_q"] for t in record["tasks"])
+        assert 0 < summary["peak_abs_q"] <= 1.00001
     scratch = next(r for r in result["summary"] if r["arm"] == "scratch")
     assert scratch["old_final"] is None and scratch["forgetting"] is None
     run_study(study)
@@ -205,14 +368,16 @@ def test_discrete_panel_restore_export_and_tamper(tmp_path, monkeypatch):
             episodes=len(starts),
             start_positions=starts,
         )
-    assert _score(cfg, checkpoint, goal, {}) == measured["success_rate"]
+    assert result["records"][0]["tasks"][2]["routes"][0] == measured["success_rate"]
     path = folder / "summary.json"
     rows = json.loads(path.read_text())
-    rows[-1]["replay_diagnostics"][0]["selected_tasks"] = [3]
-    path.write_text(json.dumps(rows))
-    (folder / "seed_731/sequential/task_3/metrics.json").write_text(json.dumps(rows[-1]))
-    with pytest.raises(ValueError, match="K/R"):
-        analyse_study(study)
+    # Incomplete selection, then a full selection that includes the current goal.
+    for ids in ([1], [1, 3]):
+        rows[-1]["replay_diagnostics"][0]["selected_tasks"] = ids
+        path.write_text(json.dumps(rows))
+        (folder / "seed_731/sequential/task_3/metrics.json").write_text(json.dumps(rows[-1]))
+        with pytest.raises(ValueError, match="K/R"):
+            analyse_study(study)
 
 
 @pytest.mark.parametrize("algorithm", ["dqn", "sac"])
@@ -224,7 +389,7 @@ def test_each_group_has_reference_and_full_cadence(tmp_path, algorithm):
         for arm in single.arms:
             cfg = single.config(arm, 731)
             if algorithm == "dqn":
-                assert cfg.training["independent_exploration"]
+                assert cfg.training.get("independent_exploration", False) == (arm == "independent")
             row = dict(solved=False, steps=100000, steps_to_threshold=None)
             interval = 3000 if algorithm == "dqn" else 10000
             row["learning_curve" if algorithm == "dqn" else "success_curve"] = [

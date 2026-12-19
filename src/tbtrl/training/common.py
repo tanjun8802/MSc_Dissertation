@@ -108,7 +108,9 @@ class LossHistory(list):
 
 def terminal_source_count(env, batches):
     """Count relabelled terminal sources on refresh draws only, even for mask-off controls."""
-    if not getattr(env, "exclude_goal_starts", False) or not hasattr(env, "decision_mask"):
+    # Reset sampling and archive relabelling are independent. A relabelled
+    # source can be terminal under either reset rule.
+    if not hasattr(env, "decision_mask"):
         return {}
     import torch
 

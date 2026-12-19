@@ -6,6 +6,7 @@ import json
 import math
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from importlib.resources import files
 from pathlib import Path
 
@@ -20,10 +21,10 @@ from tbtrl.training.task_selection import KReplayOptions
 
 from .checkpoints import load_policy
 from .config import training_settings
-from .dqn_ablation import DQN_GROUPS, DQN_MODES, TABULAR, dqn_config
+from .dqn_ablation import DQN_GROUPS, DQN_MODES, DQN_REFERENCES, TABULAR, dqn_config
 from .goal_stream import run_goal_stream
 from .phi_probe import maze_reference
-from .runner import run_experiment
+from .runner import _models, run_experiment
 from .sac_ablation import (
     SAC_GROUPS,
     SAC_MODES,
@@ -46,6 +47,7 @@ class Study:
     smoke: bool = False
     reverse: bool = False
     zero_wall: bool = False
+    goal_limit: int | None = None
 
     def __post_init__(self):
         if self.algorithm not in ("dqn", "sac"):
@@ -69,6 +71,19 @@ class Study:
         return tuple(dict.fromkeys(arm for g in self.groups for arm in self.menu[g]))
 
     @property
+    def comparisons(self):
+        # A shared learner can answer different questions in different panels.
+        # Preserve both comparisons even when training only once.
+        references = DQN_REFERENCES if self.algorithm == "dqn" else {}
+        pairs = []
+        for group in self.groups:
+            arms = self.menu[group]
+            for arm in arms[1:]:
+                ref = references.get(arm)
+                pairs.append((ref if ref in arms else "tbtrl", arm))
+        return tuple(dict.fromkeys(pairs))
+
+    @property
     def directory(self):
         return (
             Path(self.root)
@@ -79,9 +94,10 @@ class Study:
 
     @property
     def report(self):
-        return (
+        folder = (
             self.directory / "reports" / ("+".join(self.groups)) / ("-".join(map(str, self.seeds)))
         )
+        return folder if self.goal_limit is None else folder / f"first-{self.goal_limit}"
 
     def config(self, arm, seed):
         build = dqn_config if self.algorithm == "dqn" else sac_config
@@ -90,6 +106,16 @@ class Study:
         )
         if self.zero_wall:
             cfg.environment_options["wall_penalty"] = 0.0
+        if self.goal_limit is not None:
+            if (
+                self.algorithm != "dqn"
+                or type(self.goal_limit) is not int
+                or not 2 <= self.goal_limit <= len(cfg.goals)
+            ):
+                raise ValueError("DQN goal_limit must be between two and the stream length")
+            # Truncate only after configuring the full stream. Even 'all' must
+            # keep its selector cap when the same run is extended later.
+            cfg.goals = cfg.goals[: self.goal_limit]
         return cfg
 
     def mode(self, arm):
@@ -190,6 +216,9 @@ def _check_replay(row, cfg, task):
         if (
             len(set(ids)) != len(ids)
             or len(ids) > opts.max_tasks
+            or (
+                cfg.algorithm == "dqn" and len(ids) != min(task, opts.max_tasks, opts.sample_budget)
+            )
             or any(i < 0 or i >= task for i in ids)
             or d["replay_samples"] != (opts.sample_budget if ids else 0)
             or (task and opts.max_tasks and not ids)
@@ -209,29 +238,56 @@ def _check_replay(row, cfg, task):
         raise ValueError("Replay archive violates the declared budget or grouping")
 
 
-def _score(cfg, checkpoint, goal, refs):
-    """Scoring only. Enumerated cells and reference transitions never enter learning."""
+def _score_sac(cfg, checkpoint, goal):
     policy = load_policy(checkpoint, goal=goal, device="cpu")
     with closing(make_environment(cfg.environment, goal, **cfg.environment_options)) as env:
-        if cfg.algorithm == "sac":
-            centres = np.asarray(env.unwrapped._free_cells, dtype=np.float32) + 0.5
-            starts = centres[np.linalg.norm(centres - goal, axis=1) > env.goal_radius]
-            return evaluate_policy_metrics(
-                env, policy, goal, episodes=len(starts), start_positions=starts
-            )["success_rate"]
+        centres = np.asarray(env.unwrapped._free_cells, dtype=np.float32) + 0.5
+        starts = centres[np.linalg.norm(centres - goal, axis=1) > env.goal_radius]
+        return evaluate_policy_metrics(
+            env, policy, goal, episodes=len(starts), start_positions=starts
+        )["success_rate"]
+
+
+@torch.no_grad()
+def _dqn_routes(cfg, saved, refs):
+    """Score all live starts and audit Q scale with the same one-state greedy calls."""
+    factory = partial(make_environment, cfg.environment, **cfg.environment_options)
+    if saved.get("format_version") != 1:
+        raise ValueError("Unsupported checkpoint format.")
+    network, target_network = _models(cfg, factory, "cpu")
+    network.load_state_dict(saved["network"])
+    target_network.load_state_dict(saved["target"])
+    network.eval()
+    routes, peak = [], 0.0
+    for j, goal in enumerate(saved["config"]["goals"]):
+        if saved["mode"] == "scratch" and j < saved["task_id"]:
+            routes.append(None)
+            continue
         key = tuple(goal)
         if key not in refs:
-            refs[key] = maze_reference(env, cfg.training["gamma"])
+            with closing(factory(goal=goal)) as env:
+                refs[key] = maze_reference(env, cfg.training["gamma"])
         ref = refs[key]
         target = ref["goal_index"]
         indices = np.arange(len(ref["states"]))
-        actions = [policy(s) for s in ref["states"]]
-        successors = ref["successors"][indices, actions]
-        successors[target] = target
-        positions = indices[indices != target]
+        live = indices[indices != target]
+        g = torch.tensor([goal], dtype=torch.float32)
+        values = torch.cat(
+            [
+                network.q_val_for_argmax_action(torch.as_tensor(s).view(1, -1), g)
+                for s in ref["states"][live]
+            ]
+        )
+        if not torch.isfinite(values).all():
+            raise ValueError("Nonfinite action values at a decision state")
+        peak = max(peak, values.abs().max().item())
+        successors = indices.copy()
+        successors[live] = ref["successors"][live, values.argmax(1).numpy()]
+        positions = live
         for _ in range(ref["horizon"]):
             positions = successors[positions]
-        return float(np.mean(positions == target))
+        routes.append(float(np.mean(positions == target)))
+    return routes, peak
 
 
 def _verify_arm(folder, cfg, arm, mode, refs):
@@ -291,7 +347,12 @@ def _verify_arm(folder, cfg, arm, mode, refs):
             weights = [
                 t for key in ("network", "actor", "critic") for t in saved.get(key, {}).values()
             ]
-            if not weights or not all(torch.isfinite(t).all() for t in weights):
+            targets = list(saved.get("target", {}).values())
+            if (
+                not weights
+                or not targets
+                or not all(torch.isfinite(t).all() for t in weights + targets)
+            ):
                 raise ValueError("Missing or nonfinite model weights")
             diags = row["replay_diagnostics"]
             resources = dict(
@@ -302,10 +363,13 @@ def _verify_arm(folder, cfg, arm, mode, refs):
                 online_state_elements=sum(t.numel() for t in weights),
                 train_seconds=row["elapsed_seconds"],
             )
-            routes = [
-                None if mode == "scratch" and j < i else _score(cfg, checkpoint, g, refs)
-                for j, g in enumerate(goals[: i + 1])
-            ]
+            if cfg.algorithm == "dqn":
+                routes, resources["max_abs_q"] = _dqn_routes(cfg, saved, refs)
+            else:
+                routes = [
+                    None if mode == "scratch" and j < i else _score_sac(cfg, checkpoint, g)
+                    for j, g in enumerate(goals[: i + 1])
+                ]
         if (
             len(routes) != i + 1
             or any(not 0 <= x <= 1 for x in routes if x is not None)
@@ -334,6 +398,8 @@ def _summary(seed, arm, tasks):
     return dict(
         seed=seed,
         arm=arm,
+        first_success=tasks[0]["routes"][0],
+        peak_abs_q=max((r["max_abs_q"] for r in tasks if "max_abs_q" in r), default=None),
         post_first=len(later),
         hits=sum(r["threshold"] is not None for r in later),
         capped_steps=float(np.mean([r["threshold"] or r["steps"] for r in later])),
@@ -446,20 +512,19 @@ def _analyse(study, refresh):
                         final_alpha=row["final_alpha"],
                         threshold=row["steps_to_threshold"],
                         mean_success=float(np.mean([y for _, y in row["success_curve"]])),
-                        centre_success=_score(base, checkpoint, base.goals[1], refs),
+                        centre_success=_score_sac(base, checkpoint, base.goals[1]),
                     )
                 )
     # Use one observation per independent stream. A within-stream cell is not a seed.
     contrasts = []
     for seed in study.seeds:
         rows = {s["arm"]: s for s in summary if s["seed"] == seed}
-        base = rows["tbtrl"]
-        for arm, row in rows.items():
-            if arm == "tbtrl":
-                continue
+        for reference, arm in study.comparisons:
+            base, row = rows[reference], rows[arm]
             contrasts.append(
                 dict(
                     seed=seed,
+                    reference=base["arm"],
                     control=arm,
                     steps_saved=row["capped_steps"] - base["capped_steps"],
                     hit_difference=base["hits"] - row["hits"],

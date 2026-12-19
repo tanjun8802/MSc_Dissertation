@@ -136,17 +136,25 @@ with tempfile.TemporaryDirectory(prefix="tbtrl-notebooks-") as directory:
         if path.stem.endswith("_Ablations"):
             layout = "fourrooms" if "FourRooms" in path.stem else "maze"
             algorithm = "dqn" if "DQN" in path.stem else "sac"
+            run_id, seed = (
+                ("tbtrl-dqn-ablation-v2", 42) if algorithm == "dqn" else ("tbtrl-ablation-v1", 731)
+            )
             study = (
                 work
-                / "runs/tbtrl-ablation-v1"
+                / "runs"
+                / run_id
                 / f"{layout}-{algorithm}"
-                / "smoke/forward/reports/main/731"
+                / f"smoke/forward/reports/main/{seed}"
             )
             report = json.loads((study / "report.json").read_text())
             assert report["smoke"] and len(report["records"]) == 4
             assert all(len(r["tasks"]) == 4 for r in report["records"])
             assert len(list(study.glob("*.png"))) == 3
             assert (study / "paired.csv").is_file()
+            if algorithm == "dqn":
+                assert report["plan"]["arms"] == ["tbtrl", "fine-tune", "scratch", "basis"]
+                assert all(r["peak_abs_q"] <= 1.00001 for r in report["summary"])
+                assert (study / "diagnostics/outcomes.png").is_file()
         elif path.stem == "TBTRL_GridworldMaze_DecisionReplay":
             study = work / "runs/maze-decision-replay-v1/smoke"
             assert len(list((study / "matched").glob("seed_*/*/audit/summary.json"))) == 4

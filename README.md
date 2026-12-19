@@ -28,6 +28,13 @@ These notebooks open in analysis mode. Set both `RUN_EXPERIMENTS` and `SMOKE` to
 `True` for a short four-goal check. Run one notebook at a time. The full budget
 requires an explicit training switch. Results stay under a separate run ID.
 
+The DQN ablations use the fixed-budget Maze follow-up configuration and save
+under `runs/tbtrl-dqn-ablation-v2/`. To check the first three goals at the
+full training budget, use `RUN_EXPERIMENTS = True`, `SMOKE = False`,
+`GROUPS = ("baseline",)` and `GOAL_LIMIT = 3`. To continue into the full comparison,
+switch to `GROUPS = ("main",)` and `GOAL_LIMIT = None` in the same run.
+Keep the backend, seed, task order and training settings unchanged.
+
 ## Install and run
 
 Use Python 3.12 and [uv](https://docs.astral.sh/uv/) for the locked environment.

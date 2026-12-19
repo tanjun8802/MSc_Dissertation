@@ -30,7 +30,7 @@ Each arm reported zero terminal-source rows in 86,784 historical refresh samples
 
 ### Reproduce or inspect
 
-Use these overrides in the FourRooms DQN notebook. Leave training off for saved analysis. Scores and checkpoints on the original machine are under `runs/tbtrl-pilot-dec14/fourrooms-dqn/full-12000/forward/`. For a fresh run elsewhere, enable training with a fresh run ID.
+This is the historical soft-penalty protocol. Use the FourRooms DQN notebook and source at commit `0e54999` for these overrides. The version 2 notebook now uses the projected Maze follow-up settings. Leave training off for saved analysis. Scores and checkpoints on the original machine are under `runs/tbtrl-pilot-dec14/fourrooms-dqn/full-12000/forward/`. For a fresh run elsewhere, enable training with a fresh run ID.
 
 ```python
 RUN_ID = "tbtrl-pilot-dec14"
