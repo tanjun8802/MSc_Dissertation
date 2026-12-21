@@ -160,6 +160,82 @@ def check_rollouts(env, network, goal, ref, records):
         )
 
 
+def _check_panel(study, report):
+    plan = report["plan"]
+    if (
+        study.algorithm != "dqn"
+        or plan["directory"] != str(study.directory)
+        or tuple(plan.get("historical_arms", ())) != study.historical_arms
+        or tuple(plan["arms"]) != study.arms
+        or tuple(plan["seeds"]) != study.seeds
+        or plan["tasks_per_stream"] != len(study.config("tbtrl", study.seeds[0]).goals)
+    ):
+        raise ValueError("Use a matching verified DQN panel")
+
+
+def audit_first_goal(study, report):
+    """Check signed greedy Q against the single terminal reward before any switch."""
+    from contextlib import closing
+    from functools import partial
+
+    from tbtrl.experiments.dqn_ablation import TABULAR
+    from tbtrl.experiments.runner import _models
+    from tbtrl.random import preserve_rng_state
+
+    _check_panel(study, report)
+    rows = []
+    with preserve_rng_state(), torch.no_grad():
+        for record in report["records"]:
+            arm, seed = record["arm"], record["seed"]
+            if arm in TABULAR:
+                continue
+            cfg = study.config(arm, seed)
+            goal = cfg.goals[0]
+            path = (
+                study.arm_folder(arm, seed) / f"seed_{seed}/{study.mode(arm)}/task_0/checkpoint.pt"
+            )
+            factory = partial(make_environment, cfg.environment, **cfg.environment_options)
+            network, _ = _models(cfg, factory, "cpu")
+            network.load_state_dict(
+                torch.load(path, map_location="cpu", weights_only=True)["network"]
+            )
+            network.eval()
+            with closing(factory(goal=goal)) as env:
+                if (
+                    env.reward_mode != "simple"
+                    or env.step_reward > 0
+                    or env.wall_penalty > 0
+                    or env.goal_reward != 1
+                ):
+                    raise ValueError(
+                        "The unit return bound requires a single positive terminal reward"
+                    )
+                ref = maze_reference(env, cfg.training["gamma"])
+            g = torch.tensor([goal], dtype=torch.float32)
+            q = np.stack(
+                [
+                    network.q_val_for_argmax_action(torch.as_tensor(s).view(1, -1), g)[0].numpy()
+                    for s in ref["states"]
+                ]
+            )
+            success = float(successful_starts(ref, q.argmax(1)).mean())
+            check(success == record["tasks"][0]["routes"][0], "First-goal score mismatch")
+            values = np.delete(q.max(axis=1), ref["goal_index"])
+            rows.append(
+                dict(
+                    seed=seed,
+                    arm=arm,
+                    origin=record.get("origin", "sequential"),
+                    first_success=success,
+                    starts=len(values),
+                    above_one=int((values > 1.00001).sum()),
+                    max_greedy_q=float(values.max()),
+                )
+            )
+    write_rows(rows, study.report / "first-goal.csv")
+    return rows
+
+
 def audit_ablation_panel(study, report, *, rollouts=False):
     """Decompose old-goal failures of the final shared DQN. Never alter training."""
     from contextlib import closing
@@ -168,23 +244,18 @@ def audit_ablation_panel(study, report, *, rollouts=False):
     from tbtrl.experiments.runner import _models
     from tbtrl.random import preserve_rng_state
 
-    if study.algorithm != "dqn" or report["plan"]["directory"] != str(study.directory):
-        raise ValueError("Use a matching verified DQN panel")
+    _check_panel(study, report)
     output = []
     details = []
     with preserve_rng_state(), torch.no_grad():
         for record in report["records"]:
             arm, seed = record["arm"], record["seed"]
+            origin = record.get("origin", "sequential")
             if arm in TABULAR or arm == "scratch":
                 continue
             cfg = study.config(arm, seed)
             last = len(cfg.goals) - 1
-            path = (
-                study.directory
-                / f"seed_{seed}"
-                / arm
-                / f"seed_{seed}/sequential/task_{last}/checkpoint.pt"
-            )
+            path = study.arm_folder(arm, seed) / f"seed_{seed}/sequential/task_{last}/checkpoint.pt"
             checkpoint = torch.load(path, map_location="cpu", weights_only=True)
 
             def factory(goal):
@@ -237,13 +308,14 @@ def audit_ablation_panel(study, report, *, rollouts=False):
                         dict(
                             seed=seed,
                             arm=arm,
+                            origin=origin,
                             goal_index=i + 1,
                             start=c["start"],
                             outcome=outcome,
                             rescued=rescued,
                         )
                     )
-            output.append(dict(seed=seed, arm=arm, **counts))
+            output.append(dict(seed=seed, arm=arm, origin=origin, **counts))
     write_rows(details, study.report / "route-outcomes.csv")
     write_rows(output, study.report / "loops.csv")
     return output
@@ -255,7 +327,12 @@ def plot_ablation_outcomes(rows, study, *, style):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import PercentFormatter
 
-    labels = [r["arm"] + (f" · {r['seed']}" if len(study.seeds) > 1 else "") for r in rows]
+    labels = [
+        r["arm"]
+        + (" (saved)" if r["arm"] in study.historical_arms else "")
+        + (f" · {r['seed']}" if len(study.seeds) > 1 else "")
+        for r in rows
+    ]
     scale = np.array([r["starts"] for r in rows])
     xpos = np.arange(len(rows))
     fig, ax = plt.subplots(

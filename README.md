@@ -28,12 +28,21 @@ These notebooks open in analysis mode. Set both `RUN_EXPERIMENTS` and `SMOKE` to
 `True` for a short four-goal check. Run one notebook at a time. The full budget
 requires an explicit training switch. Results stay under a separate run ID.
 
-The DQN ablations use the fixed-budget Maze follow-up configuration and save
-under `runs/tbtrl-dqn-ablation-v2/`. To check the first three goals at the
-full training budget, use `RUN_EXPERIMENTS = True`, `SMOKE = False`,
-`GROUPS = ("baseline",)` and `GOAL_LIMIT = 3`. To continue into the full comparison,
-switch to `GROUPS = ("main",)` and `GOAL_LIMIT = None` in the same run.
-Keep the backend, seed, task order and training settings unchanged.
+Run the Maze DQN notebook as supplied to rescore the four saved methods on
+seeds 42, 123 and 456. It reads the local archive at
+`runs/maze-dqn-fixed-budget-recovery-v1/full/acquisition/` and writes the new
+reports under `runs/tbtrl-dqn-ablation-v2/`. These historical runs evaluated
+future goals. The new scorer uses only the goals learned by each checkpoint.
+Sections 6 and 7 also load completed comparison runs when available. The
+[Maze results](docs/maze-dqn-comparisons.md) include the three-seed tabular
+comparison and a shorter CPU pilot for the neural alternatives.
+
+For [neural comparisons](docs/ablation-study.md#neural-successor-controls), choose
+`GROUPS = ("usf",)`, `("neural",)` or `("continual",)` and set
+`RUN_EXPERIMENTS = True`. Use `GOAL_LIMIT = 3` for a pilot and extend it with
+`None`. Keep the backend, seed, task order and training settings unchanged.
+For a fully sequential comparison or a checkout without the archive, set
+`USE_SAVED_FOLLOWUP = False`. The FourRooms notebook always uses its own runs.
 
 ## Install and run
 

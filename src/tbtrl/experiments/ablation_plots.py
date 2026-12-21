@@ -19,7 +19,15 @@ def _heading(report, title):
     layout = "FourRooms" if report["layout"] == "fourrooms" else "Maze"
     label = "SMOKE ONLY" if report["smoke"] else f"{len(report['plan']['seeds'])} seed(s)"
     reward = " · zero wall cost" if report["zero_wall"] else ""
+    if report["plan"].get("historical_arms"):
+        label += " · mixed protocols" if len(report["cohorts"]) > 1 else " · historical"
     return f"{layout} {report['algorithm'].upper()}{reward}   /   {title}   /   {label}"
+
+
+def _name(report, arm):
+    if arm in report["plan"].get("historical_arms", ()) and len(report["cohorts"]) > 1:
+        return f"{arm} (historical)"
+    return arm
 
 
 @styled
@@ -40,7 +48,7 @@ def comparisons(report, *, style=DEFAULT_STYLE):
         ax.set_title(label, pad=10)
         ax.set_xlim(-0.05, 1.05)
         ax.set_ylim(len(arms) - 0.45, -0.55)
-        ax.set_yticks(range(len(arms)), arms)
+        ax.set_yticks(range(len(arms)), [_name(report, arm) for arm in arms])
         ax.tick_params(axis="y", length=0)
         ax.spines["left"].set_visible(False)
         ax.grid(axis="x", color="#dee5eb", linewidth=0.7)
@@ -101,7 +109,7 @@ def curves(report, *, style=DEFAULT_STYLE):
             x = curves[0, :, 0]
             series.append(curves[:, :, 1].mean(0))
         color = COLORS[0] if arm == "tbtrl" else COLORS[2]
-        ax.set_title(arm, loc="left")
+        ax.set_title(_name(report, arm), loc="left")
         ax.grid(color="#e5eaee", lw=0.6)
         ax.plot(x, np.array(series).T, color=color, alpha=0.27, lw=0.8)
         ax.plot(x, np.mean(series, 0), color=color, lw=1.7, marker="o", ms=2.6)
@@ -144,7 +152,7 @@ def retention(report, *, style=DEFAULT_STYLE):
         annotate_matrix(ax, matrix, percent=True)
         ax.set_xticks(range(n), range(1, n + 1))
         ax.set_yticks(range(n), range(1, n + 1))
-        ax.set_title(arm, loc="left")
+        ax.set_title(_name(report, arm), loc="left")
         ax.set_ylabel("After task")
         ax.set_xlabel("Goal tested")
         for i in range(n):

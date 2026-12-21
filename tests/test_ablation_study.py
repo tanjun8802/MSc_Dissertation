@@ -187,7 +187,7 @@ def test_matched_horizons_and_independent_arms(layout):
     )
     for key in ("phi_raw_norm_coef", "psi_raw_norm_coef", "goal_separation_coef", "sigreg_coef"):
         assert raw.training[key] == 0
-    for arm in ("uvfa", "simple-sf"):
+    for arm in ("uvfa", "simple-sf", "usf", "slow-sf"):
         for suffix in ("", "-ft"):
             matched = dqn_config(layout, "factorised-bare" + suffix, 42)
             control = dqn_config(layout, arm + suffix, 42)
@@ -274,6 +274,32 @@ def test_combining_panels_reuses_training_and_keeps_each_comparison(tmp_path):
         assert all(row in combined["paired"] for row in individual["paired"])
 
 
+def test_sf_panels_and_pause_resume(tmp_path):
+    study = Study(tmp_path / "resumed", "maze", "dqn", ("usf", "continual", "neural"), smoke=True)
+    assert ("simple-sf", "slow-sf") in study.comparisons
+    assert ("simple-sf-ft", "slow-sf-ft") in study.comparisons
+    assert ("usf", "usf-ft") in study.comparisons
+    assert ("per-goal", "usf") in study.comparisons
+    assert ("tbtrl", "usf") in study.comparisons
+    run_study(replace(study, goal_limit=2))
+    run_study(study)
+    results = analyse_study(study)
+    assert len(results["records"]) == len(set(study.arms))
+    arms = {r["arm"]: r["tasks"][-1] for r in results["records"]}
+    assert arms["slow-sf"]["online_state_bytes"] > arms["simple-sf"]["online_state_bytes"]
+    for arm in ("usf", "slow-sf"):
+        assert arms[arm]["refresh_draws"] > 0 and arms[arm + "-ft"]["refresh_draws"] == 0
+        uninterrupted = tmp_path / "uninterrupted" / arm
+        run_goal_stream(study.config(arm, 731), uninterrupted, verbose=False)
+        tail = "seed_731/sequential/task_3/checkpoint.pt"
+        expected = torch.load(uninterrupted / tail, map_location="cpu", weights_only=True)
+        saved = torch.load(study.arm_folder(arm, 731) / tail, map_location="cpu", weights_only=True)
+        if arm == "slow-sf":
+            assert saved["network"]["consolidation.slow"].shape[0] == 8
+        for key in ("network", "target"):
+            torch.testing.assert_close(saved[key], expected[key], rtol=0, atol=0)
+
+
 def test_selector_ablation_preserves_the_common_prefix(tmp_path):
     study = Study(tmp_path, "maze", "dqn", ("replay",), seeds=(42,), smoke=True)
     arms = ("canonical", "canonical-basis", "balanced", "contrast")
@@ -303,6 +329,8 @@ def test_selector_ablation_preserves_the_common_prefix(tmp_path):
     [
         ("dqn", "tbtrl"),
         ("dqn", "simple-sf"),
+        ("dqn", "usf"),
+        ("dqn", "slow-sf"),
         ("sac", "mlp-sac"),
         ("sac", "scaled-both"),
         ("sac", "policy-kl"),
@@ -343,8 +371,11 @@ def test_discrete_panel_restore_export_and_tamper(tmp_path, monkeypatch):
     assert result == analyse_study(study)
     assert result == analyse_study(study, refresh=True)
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    from audit_policy_loops import audit_ablation_panel
+    from audit_policy_loops import audit_ablation_panel, audit_first_goal
 
+    first = audit_first_goal(study, result)
+    assert len(first) == 4 and all(row["above_one"] == 0 and row["starts"] == 51 for row in first)
+    assert (study.report / "first-goal.csv").exists()
     cases = audit_ablation_panel(study, result, rollouts=True)
     assert len(cases) == 3
     for row in cases:

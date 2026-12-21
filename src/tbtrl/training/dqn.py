@@ -14,7 +14,7 @@ from tbtrl.losses import (
     norm_penalty_loss_l2,
     online_goal_separation_loss,
 )
-from tbtrl.models.goal_control import GoalQControl
+from tbtrl.models.goal_control import SIMPLE_SF_KINDS, GoalQControl
 from tbtrl.random import set_seed
 from tbtrl.replay import ReplayBuffer
 from tbtrl.training.action_gap import advantage_target, validate_advantage_alpha
@@ -29,6 +29,50 @@ from tbtrl.training.results import DQNResult
 from tbtrl.training.task_selection import KReplayOptions, TaskSelector
 
 logger = logging.getLogger(__name__)
+
+# Ma et al. (arXiv:2001.04025), Appendix F, constant-reward grid.
+USF_SUCCESSOR_COEF = 0.01
+
+
+def _relabel_and_discount(env, batch, goal, gamma, bootstrap_on_truncation):
+    """Use the selected task's reward and termination for both Bellman equations."""
+    rewards, terminated = env.relabel_transitions(batch, goal)
+    done = terminated if bootstrap_on_truncation else (terminated + batch.truncated).clamp(0, 1)
+    return rewards, gamma * (1.0 - done)
+
+
+def usf_loss_terms(network, target, batch, goals, rewards, discounts, mask=None):
+    """Scalar TD and vector SF errors (Ma et al., Eqs. 3–4), plus reward regression.
+
+    The online transition features learn solely from observed reward. Treat them
+    as fixed cumulants in the SF target. Both bootstraps use the same target
+    policy action, including when the maximum scalar value has ties.
+    """
+
+    def take_action(vectors, actions):
+        indices = actions.long().reshape(-1, 1, 1).expand(-1, 1, vectors.shape[-1])
+        return vectors.gather(1, indices).squeeze(1)
+
+    if rewards.shape != (len(batch.obs), 1) or discounts.shape != rewards.shape:
+        raise ValueError("USF requires one reward and discount per transition, both shaped [B, 1].")
+    w = network.encode_goal(goals)
+    values, successors = network.action_values_and_successors(batch.obs, w)
+    features = network.transition_features(batch.obs, batch.actions, batch.next_obs)
+    with torch.no_grad():
+        next_values, next_successors = target.action_values_and_successors(
+            batch.next_obs, target.encode_goal(goals)
+        )
+        best, greedy = next_values.max(dim=1, keepdim=True)
+        value_target = rewards + discounts * best
+        sf_target = features.detach() + discounts * take_action(next_successors, greedy)
+    q = values.gather(1, batch.actions.long().reshape(-1, 1))
+    sf = take_action(successors, batch.actions)
+    predicted_reward = (features * w).sum(dim=-1, keepdim=True)
+    return (
+        decision_mean((q - value_target).square(), mask),
+        decision_mean((sf - sf_target).square().sum(dim=-1), mask),
+        decision_mean((predicted_reward - rewards).square(), mask),
+    )
 
 
 def train_dqn(
@@ -263,33 +307,19 @@ def train_dqn(
         psi = network.encode_goal(goal_batch)
         return network.q_val_for_argmax_action_from_embedding(obs_t, psi, normalize_embedding=False)
 
-    def moving_td_target(batch, batch_goal):
-        """
-        Compute TD targets using:
-        - rewards recomputed from env.{compute_simple,compute_shaped}_reward
-        - q_target_network for bootstrap
-
-        batch_goal: numpy or torch goal for the task being trained.
-        """
-        (rewards, terminated) = env.relabel_transitions(batch, batch_goal)
+    def moving_td_target(batch, batch_goal, rewards, discounts):
         next_obs = batch.next_obs
-        truncated = batch.truncated
         next_goal_batch = goal_batch_for(batch_goal, next_obs.shape[0], next_obs.device)
         with torch.no_grad():
             next_q_values = q_all_actions_from_goal(q_target_network, next_obs, next_goal_batch)
             next_q = next_q_values.max(dim=-1, keepdim=True).values
-            if bootstrap_on_truncation:
-                bootstrap_mask = 1.0 - terminated
-            else:
-                done = torch.clamp(terminated + truncated, min=0.0, max=1.0)
-                bootstrap_mask = 1.0 - done
-            target = rewards + gamma * bootstrap_mask * next_q
+            target = rewards + discounts * next_q
             if advantage_alpha > 0:
                 current_values = q_all_actions_from_goal(
                     q_target_network, batch.obs, next_goal_batch
                 )
                 target = advantage_target(target, current_values, batch.actions, advantage_alpha)
-        return target, rewards
+        return target
 
     def factorised_q_from_batch(batch, batch_goal):
         action_onehot = action_onehot_from_batch(batch)
@@ -299,9 +329,22 @@ def train_dqn(
         return (phi * psi).sum(dim=-1, keepdim=True)
 
     def task_loss(batch, batch_goal):
-        target, rewards = moving_td_target(batch, batch_goal)
-        if control:
+        rewards, discounts = _relabel_and_discount(
+            env, batch, batch_goal, gamma, bootstrap_on_truncation
+        )
+        mask_sources = getattr(env, "mask_terminal_sources", False)
+        if control or mask_sources:
             goals = goal_batch_for(batch_goal, len(batch.obs), batch.obs.device)
+        mask = env.decision_mask(batch.obs, goals) if mask_sources else None
+        if control and q_network.kind == "usf":
+            td, successor, reward = usf_loss_terms(
+                q_network, q_target_network, batch, goals, rewards, discounts, mask
+            )
+            successor_losses.append(successor.detach())
+            reward_losses.append(reward.detach())
+            return td + USF_SUCCESSOR_COEF * successor + reward, td
+        target = moving_td_target(batch, batch_goal, rewards, discounts)
+        if control:
             scores = q_network.q_val_for_argmax_action(batch.obs, goals)
             q_values = scores.gather(1, batch.actions.long().view(-1, 1))
         else:
@@ -310,20 +353,17 @@ def train_dqn(
             raise RuntimeError(
                 f"Q-values and targets have different shapes: {q_values.shape} vs {target.shape}."
             )
-        mask = None
-        if getattr(env, "mask_terminal_sources", False):
-            goals = goal_batch_for(batch_goal, len(batch.obs), batch.obs.device)
-            mask = env.decision_mask(batch.obs, goals)
         td = (
             F.mse_loss(q_values, target)
             if mask is None
             else decision_mean((q_values - target).square(), mask)
         )
-        if control and q_network.kind == "simple-sf":
+        if control and q_network.kind in SIMPLE_SF_KINDS:
             estimate = q_network.reward_prediction(batch.next_obs, goals)
-            reward_losses.append(decision_mean((estimate - rewards).square(), mask))
-            return td + reward_losses[-1]
-        return td
+            reward = decision_mean((estimate - rewards).square(), mask)
+            reward_losses.append(reward.detach())
+            return td + reward, td
+        return td, td
 
     def sigreg_phi_loss(batch):
         action_onehot = action_onehot_from_batch(batch)
@@ -470,10 +510,12 @@ def train_dqn(
                     replay_batches.append((old_task_id, old_goal, old_batch))
             regularised_goals = task_goals
         reward_losses = []
-        current_loss = task_loss(current_batch, goal)
+        successor_losses = []
+        current_loss, current_td = task_loss(current_batch, goal)
         old_losses = []
         for old_task_id, old_goal, old_batch in replay_batches:
-            old_losses.append(task_loss(old_batch, old_goal))
+            old_loss, _ = task_loss(old_batch, old_goal)
+            old_losses.append(old_loss)
         weighting_seconds = 0.0
         gradient_metrics = dict(
             weighting_gradient_passes=0, current_shared_grad_norm=None, replay_shared_grad_norms=[]
@@ -599,6 +641,8 @@ def train_dqn(
             opt_sa.step()
         if lr_goal_init > 0.0:
             opt_goal.step()
+        if control and q_network.kind == "slow-sf" and lr_sa > 0.0:
+            q_network.consolidation.step(q_network.sa_encoder)
         bounded_metrics = {}
         gap_metrics = dict(
             advantage_alpha=advantage_alpha,
@@ -644,13 +688,22 @@ def train_dqn(
                 "q_bound": None
                 if soft_ball
                 else float(q_network.phi_max_norm * q_network.psi_max_norm),
-                "td": (current_loss - reward_losses[0] if reward_losses else current_loss)
-                .detach()
-                .item(),
+                "td": current_td.detach().item(),
                 **(
                     {
-                        "reward_fit": reward_losses[0].detach().item(),
-                        "replay_reward_fit": torch.stack(reward_losses[1:]).mean().detach().item()
+                        "successor_td": successor_losses[0].item(),
+                        "successor_coef": USF_SUCCESSOR_COEF,
+                        "replay_successor_td": torch.stack(successor_losses[1:]).mean().item()
+                        if old_losses
+                        else 0.0,
+                    }
+                    if successor_losses
+                    else {}
+                ),
+                **(
+                    {
+                        "reward_fit": reward_losses[0].item(),
+                        "replay_reward_fit": torch.stack(reward_losses[1:]).mean().item()
                         if old_losses
                         else 0.0,
                     }

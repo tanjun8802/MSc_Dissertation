@@ -2,13 +2,16 @@
 
 from pathlib import Path
 
+from tbtrl.models.goal_control import DQN_CONTROLS
+
 from .config import load_config
 from .dqn_followup import configure_followup
 
 _CONFIGS = Path(__file__).resolve().parents[3] / "configs"
 TABULAR = ("sf", "sf-gpi", "spectral-sf")
 
-_FOLLOWUP = {
+FOLLOWUP_SEEDS = (42, 123, 456)
+FOLLOWUP = {
     "tbtrl": "random-k4",
     "fine-tune": "fine-tuning",
     "scratch": "scratch",
@@ -17,7 +20,7 @@ _FOLLOWUP = {
 _ORDERED_REPLAY = ("k1", "all", "balanced", "canonical-basis", "contrast", "interference")
 DQN_GROUPS = {
     "baseline": ("tbtrl",),
-    "main": tuple(_FOLLOWUP),
+    "main": tuple(FOLLOWUP),
     "scale": ("tbtrl", "no-sigreg", "scaled"),
     "regularisers": (
         "tbtrl",
@@ -39,12 +42,13 @@ DQN_GROUPS = {
         "per-goal",
         "factorised-bare",
         "factorised-bare-ft",
-        "uvfa",
-        "uvfa-ft",
-        "simple-sf",
-        "simple-sf-ft",
+        *(name + suffix for name in DQN_CONTROLS for suffix in ("", "-ft")),
     ),
-    "successors": ("tbtrl", "simple-sf", "simple-sf-ft", *TABULAR),
+    "usf": ("tbtrl", "usf", "usf-ft"),
+    "continual": ("tbtrl", "simple-sf", "slow-sf", "simple-sf-ft", "slow-sf-ft"),
+    "neural": ("tbtrl", "per-goal", *DQN_CONTROLS),
+    "tabular": ("tbtrl", *TABULAR),
+    "successors": ("tbtrl", "usf", "simple-sf", "slow-sf", "simple-sf-ft", *TABULAR),
 }
 DQN_MODES = {
     arm: "scratch" if arm == "scratch" else "sequential"
@@ -64,10 +68,9 @@ DQN_REFERENCES = {
     "live-only": "exclude-starts",
     "factorised-bare": "per-goal",
     "factorised-bare-ft": "factorised-bare",
-    "uvfa": "factorised-bare",
-    "uvfa-ft": "factorised-bare-ft",
-    "simple-sf": "factorised-bare",
-    "simple-sf-ft": "factorised-bare-ft",
+    **{
+        name + suffix: "factorised-bare" + suffix for name in DQN_CONTROLS for suffix in ("", "-ft")
+    },
 }
 
 
@@ -83,7 +86,7 @@ def dqn_config(layout, arm, seed, *, smoke=False, steps=100_000, reverse=False):
     # Keep the known fixed-budget controls intact, including the original
     # selector RNG, task seeding, resets, archive and raw norm penalties.
     base = load_config(_CONFIGS / "tbtrl_gridworldmaze_dqn_followup.json")
-    cfg = configure_followup(base, k_values=(4,))[_FOLLOWUP.get(arm, "random-k4")]
+    cfg = configure_followup(base, k_values=(4,))[FOLLOWUP.get(arm, "random-k4")]
     if layout == "fourrooms":
         cfg.environment = "fourrooms-discrete"
         cfg.goals = load_config(_CONFIGS / "tbtrl_fourrooms_dqn.json").goals
@@ -128,13 +131,13 @@ def dqn_config(layout, arm, seed, *, smoke=False, steps=100_000, reverse=False):
     if arm in ("masked", "per-goal-masked", "live-only"):
         cfg.environment_options["mask_terminal_sources"] = True
 
-    # UVFA and Simple SF have no factor-based archive similarity. Give their
+    # External critics have no TBTRL archive similarity. Give their
     # matched bilinear control identical grouping and no penalties or clipping.
     architecture = arm.removesuffix("-ft")
-    matched = architecture in ("factorised-bare", "uvfa", "simple-sf")
+    matched = architecture == "factorised-bare" or architecture in DQN_CONTROLS
     if matched or arm in ("per-goal", "per-goal-masked"):
         cfg.archive_compression = "per_goal"
-    if architecture in ("uvfa", "simple-sf"):
+    if architecture in DQN_CONTROLS:
         cfg.critic_type = architecture
         cfg.model = {key: cfg.model[key] for key in ("hidden_dim", "rep_dim")}
     elif architecture in ("factorised-bare", "soft", "soft-bare"):

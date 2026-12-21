@@ -16,12 +16,21 @@ import torch
 from tbtrl.continuation import PROTOCOL, atomic_json, run_lock, runtime_identity
 from tbtrl.environments.registry import make_environment
 from tbtrl.evaluation import evaluate_policy_metrics
+from tbtrl.models.goal_control import DQN_CONTROLS
 from tbtrl.random import preserve_rng_state
 from tbtrl.training.task_selection import KReplayOptions
 
 from .checkpoints import load_policy
 from .config import training_settings
-from .dqn_ablation import DQN_GROUPS, DQN_MODES, DQN_REFERENCES, TABULAR, dqn_config
+from .dqn_ablation import (
+    DQN_GROUPS,
+    DQN_MODES,
+    DQN_REFERENCES,
+    FOLLOWUP,
+    FOLLOWUP_SEEDS,
+    TABULAR,
+    dqn_config,
+)
 from .goal_stream import run_goal_stream
 from .phi_probe import maze_reference
 from .runner import _models, run_experiment
@@ -48,6 +57,7 @@ class Study:
     reverse: bool = False
     zero_wall: bool = False
     goal_limit: int | None = None
+    maze_followup: Path | None = None
 
     def __post_init__(self):
         if self.algorithm not in ("dqn", "sac"):
@@ -58,6 +68,12 @@ class Study:
             raise ValueError(f"Choose groups from {tuple(self.menu)}")
         if not self.seeds or len(set(self.seeds)) != len(self.seeds):
             raise ValueError("Specify distinct seeds")
+        if self.historical_arms and not set(self.seeds) <= set(FOLLOWUP_SEEDS):
+            raise ValueError("Run fresh seeds separately from the historical Maze seeds")
+        if self.historical_arms and Path(self.root).resolve().is_relative_to(
+            Path(self.maze_followup).resolve()
+        ):
+            raise ValueError("Choose an output directory outside the historical archive")
         for seed in self.seeds:
             for arm in self.arms:
                 self.config(arm, seed)
@@ -71,6 +87,26 @@ class Study:
         return tuple(dict.fromkeys(arm for g in self.groups for arm in self.menu[g]))
 
     @property
+    def historical_arms(self):
+        if (
+            self.maze_followup is None
+            or self.algorithm != "dqn"
+            or self.layout != "maze"
+            or self.smoke
+            or self.reverse
+            or self.zero_wall
+            or self.steps != 100_000
+            or not set(self.seeds).intersection(FOLLOWUP_SEEDS)
+        ):
+            return ()
+        return tuple(a for a in self.arms if a in FOLLOWUP)
+
+    def arm_folder(self, arm, seed):
+        if arm in self.historical_arms:
+            return Path(self.maze_followup) / FOLLOWUP[arm]
+        return self.directory / f"seed_{seed}" / arm
+
+    @property
     def comparisons(self):
         # A shared learner can answer different questions in different panels.
         # Preserve both comparisons even when training only once.
@@ -81,6 +117,14 @@ class Study:
             for arm in arms[1:]:
                 ref = references.get(arm)
                 pairs.append((ref if ref in arms else "tbtrl", arm))
+            if self.algorithm != "dqn":
+                continue
+            if group == "continual":
+                pairs.extend([("simple-sf", "slow-sf"), ("simple-sf-ft", "slow-sf-ft")])
+            if group == "neural":
+                pairs.extend(("per-goal", arm) for arm in DQN_CONTROLS)
+            if group == "usf":
+                pairs.append(("usf", "usf-ft"))
         return tuple(dict.fromkeys(pairs))
 
     @property
@@ -97,6 +141,8 @@ class Study:
         folder = (
             self.directory / "reports" / ("+".join(self.groups)) / ("-".join(map(str, self.seeds)))
         )
+        if self.historical_arms:
+            folder /= "with-followup"
         return folder if self.goal_limit is None else folder / f"first-{self.goal_limit}"
 
     def config(self, arm, seed):
@@ -124,9 +170,11 @@ class Study:
     def workload(self):
         cfg = self.config("tbtrl", self.seeds[0])
         n = len(cfg.goals)
-        count = len(self.seeds) * (len(self.arms) * n + 2 * ("temperature" in self.groups))
+        fresh = len(self.arms) - len(self.historical_arms)
+        count = len(self.seeds) * (fresh * n + 2 * ("temperature" in self.groups))
         return dict(
             arms=self.arms,
+            historical_arms=self.historical_arms,
             seeds=self.seeds,
             tasks_per_stream=n,
             training_interactions=count * cfg.training["total_steps"],
@@ -151,9 +199,19 @@ def run_study(study, *, device="cpu", verbose=False):
     torch.set_num_threads(1)
     with run_lock(study.root):
         _layout_signature(study, create=True)
+        if study.historical_arms:
+            # Fail before spending a training step if a requested control is missing.
+            with preserve_rng_state(), torch.no_grad():
+                runtime, refs = runtime_identity(), {}
+                for seed in study.seeds:
+                    for arm in study.historical_arms:
+                        _study_scores(study, arm, seed, refs, False, runtime)
         for seed in study.seeds:
             folder = study.directory / f"seed_{seed}"
             for arm in study.arms:
+                if arm in study.historical_arms:
+                    print(f"Reusing fixed-budget Maze · seed {seed} · {arm}", flush=True)
+                    continue
                 cfg = study.config(arm, seed)
                 print(f"{study.layout} {study.algorithm} · seed {seed} · {arm}", flush=True)
                 if arm == "spectral-sf":
@@ -207,9 +265,12 @@ def _check_curve(row, cfg, mode, task):
     return curve
 
 
-def _check_replay(row, cfg, task):
+def _check_replay(row, cfg, task, *, historical=False):
     opts = KReplayOptions.from_dict(cfg.training["k_replay"])
-    if row["bounded_replay"]["options"] != vars(opts) or not row["replay_diagnostics"]:
+    options = row["bounded_replay"]["options"].copy()
+    if historical:
+        options.setdefault("canonical_order", False)
+    if options != vars(opts) or not row["replay_diagnostics"]:
         raise ValueError("Incorrect replay settings or missing diagnostics")
     for d in row["replay_diagnostics"]:
         ids = d["selected_tasks"]
@@ -259,7 +320,7 @@ def _dqn_routes(cfg, saved, refs):
     target_network.load_state_dict(saved["target"])
     network.eval()
     routes, peak = [], 0.0
-    for j, goal in enumerate(saved["config"]["goals"]):
+    for j, goal in enumerate(saved["config"]["goals"][: saved["task_id"] + 1]):
         if saved["mode"] == "scratch" and j < saved["task_id"]:
             routes.append(None)
             continue
@@ -290,15 +351,50 @@ def _dqn_routes(cfg, saved, refs):
     return routes, peak
 
 
-def _verify_arm(folder, cfg, arm, mode, refs):
+def _followup_inputs(folder, cfg, arm, mode, spec, rows):
+    """Identify the original bulk-evaluated acquisition run, never a recovery branch."""
+    manifest = _read(folder / "manifest.json")
+    (seed,) = cfg.seeds
+    goals = dqn_config("maze", arm, seed).goals
+    expected = cfg.to_dict() | dict(
+        name=f"TBTRL_GridworldMaze_DQN_Followup-fixed-budget-{FOLLOWUP[arm]}",
+        seeds=list(FOLLOWUP_SEEDS),
+        goals=goals,
+    )
+    # The original manifest predates layout.json. Pin the layout from that commit.
+    layout = files("tbtrl.environments").joinpath("maze_layout.json").read_bytes()
+    if (
+        hashlib.sha256(layout).hexdigest()
+        != "5069f3d504f48f14ce2c2de8f739c203093463a627d384db7c24fb03db180d8b"
+        or manifest["git_commit"] != "dc8efcf7c091f9d741b5b1f7e75c0652a74d6a92"
+        or manifest["git_dirty"] is not False
+        or manifest["config"] != expected
+        or manifest["modes"] != [mode]
+        or manifest["device"] != "mps"
+        or spec["device"] != "mps"
+        or spec["source_sha256"]
+        != "c1e8989cb60f1eb114749de9c6499a973c7d97609f493d156361647b1f299164"
+        or cfg.goals != goals[: len(cfg.goals)]
+        or [(r["seed"], r["task_id"], r["goal"]) for r in rows]
+        != [(s, i, g) for s in FOLLOWUP_SEEDS for i, g in enumerate(goals)]
+    ):
+        raise ValueError(f"Incompatible fixed-budget Maze archive in {folder}")
+    expected.pop("goals")
+    return expected, goals, [r for r in rows if r["seed"] == seed][: len(cfg.goals)]
+
+
+def _verify_arm(folder, cfg, arm, mode, refs, *, historical=False):
     spec = _read(folder / "continuation.json")
     rows = _read(folder / "summary.json")
     options = cfg.to_dict()
     goals = options.pop("goals")
+    all_goals = goals
+    if historical:
+        options, all_goals, rows = _followup_inputs(folder, cfg, arm, mode, spec, rows)
     tabular = arm in TABULAR
     if (
         spec["config"] != options
-        or spec["tasks"] != goals
+        or spec["tasks"] != all_goals
         or spec["protocol"] != PROTOCOL
         or len(rows) != len(goals)
         or (not tabular and (spec["kind"] != "rl" or spec["modes"] != [mode]))
@@ -312,12 +408,13 @@ def _verify_arm(folder, cfg, arm, mode, refs):
     (seed,) = cfg.seeds
     tasks = []
     for i, row in enumerate(rows):
+        disclosed = all_goals if historical else goals[: i + 1]
         if (row["seed"], row["mode"], row["task_id"], row["goal"], row["observed_goal_count"]) != (
             seed,
             mode,
             i,
             goals[i],
-            i + 1,
+            len(disclosed),
         ):
             raise ValueError(f"Invalid task prefix in {folder}")
         curve = _check_curve(row, cfg, mode, i)
@@ -332,9 +429,9 @@ def _verify_arm(folder, cfg, arm, mode, refs):
             path = folder / f"seed_{seed}" / mode / f"task_{i}"
             if _read(path / "metrics.json") != row or [
                 r["task_id"] for r in row["evaluation"]
-            ] != list(range(i + 1)):
+            ] != list(range(len(disclosed))):
                 raise ValueError("Saved task metrics or evaluations disagree with the prefix")
-            _check_replay(row, cfg, i)
+            _check_replay(row, cfg, i, historical=historical)
             checkpoint = path / "checkpoint.pt"
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
             settings = training_settings(cfg, mode, i)
@@ -342,7 +439,7 @@ def _verify_arm(folder, cfg, arm, mode, refs):
                 settings["initial_alpha"] = rows[i - 1]["final_alpha"]
             if (saved["seed"], saved["mode"], saved["task_id"]) != (seed, mode, i) or saved[
                 "config"
-            ] != options | dict(training=settings, goals=goals[: i + 1]):
+            ] != options | dict(training=settings, goals=disclosed):
                 raise ValueError("Wrong checkpoint or goal disclosure")
             weights = [
                 t for key in ("network", "actor", "critic") for t in saved.get(key, {}).values()
@@ -357,10 +454,12 @@ def _verify_arm(folder, cfg, arm, mode, refs):
             diags = row["replay_diagnostics"]
             resources = dict(
                 refresh_draws=sum(x["replay_samples"] for x in diags),
-                terminal_sources=sum(x["terminal_sources"] for x in diags),
+                terminal_sources=None if historical else sum(x["terminal_sources"] for x in diags),
                 archive_groups=row["replay_memory"]["groups"],
                 replay_bytes=row["replay_memory"]["allocated_transition_bytes"],
                 online_state_elements=sum(t.numel() for t in weights),
+                online_state_bytes=sum(t.numel() * t.element_size() for t in weights),
+                target_state_bytes=sum(t.numel() * t.element_size() for t in targets),
                 train_seconds=row["elapsed_seconds"],
             )
             if cfg.algorithm == "dqn":
@@ -427,8 +526,15 @@ def _fingerprint(folder, cfg, mode, arm):
     return h.hexdigest()
 
 
-def _scored(folder, cfg, arm, mode, refs, refresh, source):
-    cache = folder / "fixed-start-scores.json"
+def _study_scores(study, arm, seed, refs, refresh, source):
+    cfg, mode = study.config(arm, seed), study.mode(arm)
+    folder = study.arm_folder(arm, seed)
+    historical = arm in study.historical_arms
+    cache = (
+        study.directory / "followup-scores" / f"seed_{seed}" / f"{arm}-{len(cfg.goals)}.json"
+        if historical
+        else folder / "fixed-start-scores.json"
+    )
     signature = dict(
         files=_fingerprint(folder, cfg, mode, arm), analysis=source, config=cfg.to_dict(), mode=mode
     )
@@ -438,7 +544,7 @@ def _scored(folder, cfg, arm, mode, refs, refresh, source):
             raise ValueError("Invalid cached scores. Recheck the saved run with refresh=True.")
         if data["signature"] == signature:
             return data["tasks"], _read(folder / "continuation.json")
-    tasks, spec = _verify_arm(folder, cfg, arm, mode, refs)
+    tasks, spec = _verify_arm(folder, cfg, arm, mode, refs, historical=historical)
     data = dict(tasks=tasks, signature=signature)
     atomic_json(cache, dict(**data, sha256=_digest(data)))
     return tasks, spec
@@ -454,27 +560,30 @@ def _csv(path, rows):
 def _analyse(study, refresh):
     records, summary, pairs, checks, retention, resources = [], [], [], [], [], []
     refs = {}
-    layout = _layout_signature(study)
+    layout = _layout_signature(study, create=bool(study.historical_arms))
     runtime = runtime_identity()
-    first = device = None
+    cohorts = {}
     for seed in study.seeds:
         folder = study.directory / f"seed_{seed}"
         for arm in study.arms:
-            cfg = study.config(arm, seed)
-            tasks, spec = _scored(folder / arm, cfg, arm, study.mode(arm), refs, refresh, runtime)
+            tasks, spec = _study_scores(study, arm, seed, refs, refresh, runtime)
             if arm in TABULAR and spec["layout_sha256"] != layout["sha256"]:
                 raise ValueError("Tabular layout differs from neural layout")
             provenance = {key: spec[key] for key in runtime}
-            if first is None:
-                first = provenance
-            if arm not in TABULAR and device is None:
-                device = spec["device"]
-            if provenance != first or spec["device"] != ("cpu" if arm in TABULAR else device):
+            origin = "historical-bulk" if arm in study.historical_arms else "sequential"
+            cohort = cohorts.setdefault(origin, dict(training=provenance, device=None))
+            if arm not in TABULAR and cohort["device"] is None:
+                cohort["device"] = spec["device"]
+            if provenance != cohort["training"] or spec["device"] != (
+                "cpu" if arm in TABULAR else cohort["device"]
+            ):
                 raise ValueError("Cannot pool different training code, packages or neural backends")
-            records.append(dict(seed=seed, arm=arm, tasks=tasks))
-            summary.append(_summary(seed, arm, tasks))
+            records.append(
+                dict(seed=seed, arm=arm, origin=origin, device=spec["device"], tasks=tasks)
+            )
+            summary.append(dict(**_summary(seed, arm, tasks), origin=origin, device=spec["device"]))
             for row in tasks:
-                label = dict(seed=seed, arm=arm, task=row["task"])
+                label = dict(seed=seed, arm=arm, task=row["task"], origin=origin)
                 checks.extend(dict(**label, step=x, score=y) for x, y in row["curve"])
                 retention.extend(
                     dict(**label, goal_index=j + 1, success=y)
@@ -526,6 +635,9 @@ def _analyse(study, refresh):
                     seed=seed,
                     reference=base["arm"],
                     control=arm,
+                    protocol=base["origin"]
+                    if base["origin"] == row["origin"]
+                    else "mixed-exploratory",
                     steps_saved=row["capped_steps"] - base["capped_steps"],
                     hit_difference=base["hits"] - row["hits"],
                     check_difference=base["mean_check_score"] - row["mean_check_score"],
@@ -534,6 +646,7 @@ def _analyse(study, refresh):
                     else base["old_final"] - row["old_final"],
                 )
             )
+    single = next(iter(cohorts.values())) if len(cohorts) == 1 else None
     report = dict(
         plan=study.workload(),
         smoke=study.smoke,
@@ -541,8 +654,9 @@ def _analyse(study, refresh):
         layout=study.layout,
         zero_wall=study.zero_wall,
         reverse=study.reverse,
-        training=first,
-        device=device,
+        training=single["training"] if single else None,
+        device=single["device"] if single else "mixed",
+        cohorts=cohorts,
         analysis=runtime,
         layout_sha256=layout["sha256"],
         records=records,
@@ -567,7 +681,9 @@ def _analyse(study, refresh):
 
 def analyse_study(study, *, refresh=False):
     """Require the complete planned panel. Never train a missing arm during analysis."""
-    if not study.directory.exists():
+    if study.historical_arms:
+        Path(study.root).mkdir(parents=True, exist_ok=True)
+    elif not study.directory.exists():
         raise FileNotFoundError(study.directory)
     with run_lock(study.root), preserve_rng_state(), torch.no_grad():
         return _analyse(study, refresh)

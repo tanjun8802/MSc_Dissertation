@@ -44,6 +44,7 @@ class ExperimentConfig:
     study_overrides: dict = field(default_factory=dict)
 
     def validate(self, *, fresh_recovery_selector=False):
+        from tbtrl.models.goal_control import DQN_CONTROLS
         from tbtrl.training.common import validate_training_scalars
         from tbtrl.training.dqn import train_dqn
         from tbtrl.training.sac import train_sac
@@ -64,7 +65,7 @@ class ExperimentConfig:
                 ):
                     raise ValueError("Unknown or recursive study config override.")
 
-        if self.critic_type not in ("factorised", "mlp", "uvfa", "simple-sf"):
+        if self.critic_type not in ("factorised", "mlp", *DQN_CONTROLS):
             raise ValueError("Unknown critic_type.")
         if self.archive_compression not in ("similarity", "capacity", "per_goal"):
             raise ValueError("Unknown archive_compression.")
@@ -238,7 +239,7 @@ class ExperimentConfig:
                 )
             ):
                 raise ValueError("MLP critic controls require random per_goal global replay.")
-            if self.critic_type in ("uvfa", "simple-sf"):
+            if self.critic_type in DQN_CONTROLS:
                 if (
                     self.algorithm != "dqn"
                     or self.archive_compression != "per_goal"
